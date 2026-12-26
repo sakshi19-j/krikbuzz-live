@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
@@ -9,6 +10,7 @@ from app.live_match import (
     DEMO_LOOP,
     MAX_BACKFILL_PER_ADVANCE,
     RETAINED_LOOPS,
+    advance_if_due,
     advance_locked,
     due_sequence,
     generate_pending_commentary,
@@ -75,6 +77,77 @@ def test_advance_caps_backfill_and_repeated_calls_do_not_duplicate(test_engine):
         sequences = session.query(Ball.seq).order_by(Ball.seq).all()
 
     assert [row.seq for row in sequences] == list(range(1, 2 * MAX_BACKFILL_PER_ADVANCE + 2))
+
+
+def test_advance_if_due_does_not_lock_match_before_next_delivery(test_engine, monkeypatch):
+    started_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    def unexpected_lock(*args, **kwargs):
+        raise AssertionError("A not-yet-due match must not take the row lock.")
+
+    monkeypatch.setattr("app.live_match._match_for_update", unexpected_lock)
+    with Session(test_engine) as session, session.begin():
+        match = _match(started_at)
+        session.add(match)
+        session.flush()
+
+        result = advance_if_due(
+            session,
+            match,
+            started_at + timedelta(seconds=BALL_INTERVAL_SECONDS - 0.01),
+        )
+
+        assert result.last_seq == 0
+
+
+def test_advance_if_due_advances_due_match_once(test_engine):
+    started_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    due_at = started_at + timedelta(seconds=BALL_INTERVAL_SECONDS)
+    with Session(test_engine) as session, session.begin():
+        match = _match(started_at)
+        session.add(match)
+        session.flush()
+
+        first = advance_if_due(session, match, due_at)
+        second = advance_if_due(session, first, due_at)
+
+        assert first.last_seq == 1
+        assert second.last_seq == 1
+        assert session.query(Ball).count() == 1
+
+
+def test_advance_if_due_skips_row_lock_when_postgres_try_lock_is_busy(
+    test_engine, monkeypatch
+):
+    started_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    def unexpected_row_lock(*args, **kwargs):
+        raise AssertionError("A busy poller must not wait on the match row.")
+
+    with Session(test_engine) as session, session.begin():
+        match = _match(started_at)
+        session.add(match)
+        session.flush()
+        monkeypatch.setattr(
+            session,
+            "get_bind",
+            lambda: SimpleNamespace(
+                dialect=SimpleNamespace(name="postgresql")
+            ),
+        )
+        monkeypatch.setattr(session, "scalar", lambda statement: False)
+        monkeypatch.setattr(
+            "app.live_match._match_for_update",
+            unexpected_row_lock,
+        )
+
+        result = advance_if_due(
+            session,
+            match,
+            started_at + timedelta(seconds=BALL_INTERVAL_SECONDS),
+        )
+
+        assert result.last_seq == 0
 
 
 def test_advance_retains_only_the_configured_number_of_loops(test_engine):

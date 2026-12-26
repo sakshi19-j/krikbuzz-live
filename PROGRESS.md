@@ -85,7 +85,10 @@
 - The user provided a Vercel project URL. The frontend returned HTTP 200 and `GET /api/health` returned the exact `{"status":"ok"}` contract.
 - Live 50-client load-test attempt failed: 13 balls observed, maximum insertion-to-client latency 684.99 ms, p95 579.13 ms, 11 missing client-ball deliveries, repeated sequence-gap reports at seq 3653, and reconnect replay failed.
 - After the load run, `GET /api/matches` returned 200, but `GET /api/matches/demo/balls?since=0` returned HTTP 500; a request with a shorter cursor did not return within 40 seconds and was stopped. A separate one-client replay check could not proceed because its initial ball-list request returned HTTP 500.
-- The cause is not established from client-visible responses. Check sanitized Vercel function logs and Supabase pooler health before changing backend behavior or declaring live WebSocket support successful. No secrets or environment values were displayed.
+- Sanitized Vercel logs confirmed PostgreSQL statement timeouts while waiting for the `matches` row lock, SQLAlchemy `QueuePool` exhaustion at the configured size of 2, and WebSocket pollers stopping after database errors. This is lock/pool contention under concurrency, not evidence of an invalid database URL; no secret or environment value was displayed.
+- Mitigation: polling and ball replay no longer take a row lock when no delivery is due; due Postgres advancement uses a transaction-scoped, non-blocking advisory try-lock before taking the row lock. Read-only leaderboard and Ask routes also avoid locking the match row. Row-locked mutations refresh the match state before advancing.
+- Added focused tests for not-due polling, one-time due advancement, and skipping a busy Postgres advisory lock. `python -m pytest` passes 42 tests and backend compilation passes. Live deployment and a repeat 50-client run are required to verify the mitigation.
+- Logs also showed Gemini HTTP 429 responses and one Ask function reaching Vercel's 300-second timeout; these AI-provider symptoms need separate verification after the feed lock issue.
 
 ## Delivery notes
 

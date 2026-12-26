@@ -28,7 +28,7 @@ from app.auth import (
     verify_password,
 )
 from app.database import get_session
-from app.live_match import advance_locked, due_sequence
+from app.live_match import advance_if_due, advance_locked, due_sequence
 from app.live_ws import live_match_manager
 from app.models import Ball, ChatMessage, Match, Prediction, User, UserRole
 from app.moderation import is_blocklisted
@@ -112,12 +112,10 @@ def list_balls(
     since: int = Query(default=0, ge=0),
     session: Session = Depends(get_session),
 ) -> BallListResponse:
-    match = session.scalar(
-        select(Match).where(Match.id == match_id).with_for_update()
-    )
+    match = session.scalar(select(Match).where(Match.id == match_id))
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    advance_locked(session, match)
+    advance_if_due(session, match)
     session.commit()
 
     balls = session.scalars(
@@ -268,12 +266,10 @@ def get_leaderboard(
     match_id: str,
     session: Session = Depends(get_session),
 ) -> LeaderboardResponse:
-    match = session.scalar(
-        select(Match).where(Match.id == match_id).with_for_update()
-    )
+    match = session.scalar(select(Match).where(Match.id == match_id))
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    advance_locked(session, match)
+    advance_if_due(session, match)
     session.commit()
 
     return _leaderboard_response(session, match_id)
@@ -322,12 +318,10 @@ def ask_match(
             answer="I can answer questions about the score, current over, last ball, or leaderboard."
         )
 
-    match = session.scalar(
-        select(Match).where(Match.id == match_id).with_for_update()
-    )
+    match = session.scalar(select(Match).where(Match.id == match_id))
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    advance_locked(session, match)
+    advance_if_due(session, match)
     session.commit()
 
     latest_ball = session.scalar(

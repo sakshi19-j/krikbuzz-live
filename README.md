@@ -73,14 +73,14 @@ It snapshots the current ball sequence, connects 50 clients, checks every subseq
 
 **Local load-test result:** 50 clients against an isolated local SQLite API for 15 seconds; 6 balls, maximum insert-to-client latency 987.81 ms, p95 986.83 ms, no missing deliveries, and reconnect replay passed at the default 1-second threshold. SQLite's timestamp precision and single-process topology make this a smoke test, not a production-capacity result.
 
-**Live-link load-test result:** Failed acceptance. On the provided Vercel URL, 50 clients observed 13 balls; maximum insertion-to-client latency was 684.99 ms and p95 was 579.13 ms, but 11 client-ball deliveries were missing, clients reported a sequence gap at 3653, and reconnect replay failed. `/api/health` and the frontend returned 200, but a subsequent full ball replay returned HTTP 500 and a smaller-cursor replay did not return within 40 seconds. This needs Vercel function logs before its cause can be identified; the live test is not a pass.
+**Live-link load-test result:** Failed acceptance. On the provided Vercel URL, 50 clients observed 13 balls; maximum insertion-to-client latency was 684.99 ms and p95 was 579.13 ms, but 11 client-ball deliveries were missing, clients reported a sequence gap at 3653, and reconnect replay failed. `/api/health` and the frontend returned 200, but a subsequent full ball replay returned HTTP 500 and a smaller-cursor replay did not return within 40 seconds. Vercel logs confirmed Postgres statement timeouts waiting on the `matches` row lock and SQLAlchemy pool exhaustion. A non-blocking poll-lock mitigation is committed; the live test is not a pass until it is redeployed and rerun.
 
 ## Feature status
 
 - Implemented locally: authentication and roles, match scoring/feed, replay and automatic reconnect, predictions/leaderboard, chat, Ask, and AI commentary/moderation.
 - API tests, local browser checks, migrations, and frontend build/lint have passed. See [`PROGRESS.md`](./PROGRESS.md) for phase-by-phase evidence and known issues.
 - **Gemini direct availability is unverified:** a real SDK 2.x request timed out, including a diagnostic attempt with a 25-second timeout. The Gemini-first path did fall back successfully to Groq in a real question-classification smoke test.
-- **Deployment and live WebSockets are not verified:** Vercel setup, live WebSocket checks, and the live load test remain outstanding.
+- **Deployment and live WebSockets:** The public Vercel frontend and health endpoint returned 200. Live WebSocket acceptance failed under 50 clients; the lock-contention mitigation still needs redeployment and a passing rerun.
 - PWA offline scorecard and voice Ask are intentionally deferred until all earlier delivery checks pass.
 
 ## AI usage log

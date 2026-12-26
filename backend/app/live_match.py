@@ -170,7 +170,10 @@ def due_sequence(match: Match, now: datetime | None = None) -> int:
 
 def _match_for_update(session: Session, match_id: str) -> Match:
     match = session.scalar(
-        select(Match).where(Match.id == match_id).with_for_update()
+        select(Match)
+        .where(Match.id == match_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if match is None:
         raise MatchNotFound(match_id)
@@ -309,6 +312,32 @@ def advance_locked(
     return inserted
 
 
+def advance_if_due(
+    session: Session,
+    match: Match,
+    now: datetime | None = None,
+) -> Match:
+    current_time = _utc(now or datetime.now(timezone.utc))
+    if match.id != "demo" or due_sequence(match, current_time) <= match.last_seq:
+        return match
+
+    if session.get_bind().dialect.name == "postgresql":
+        # A transaction-scoped try-lock avoids queuing every Vercel instance on the match row.
+        acquired = session.scalar(
+            select(
+                func.pg_try_advisory_xact_lock(
+                    func.hashtextextended(match.id, 0)
+                )
+            )
+        )
+        if not acquired:
+            return match
+
+    locked_match = _match_for_update(session, match.id)
+    advance_locked(session, locked_match, current_time)
+    return locked_match
+
+
 def advance_match(match_id: str, now: datetime | None = None) -> list[Ball]:
     with Session(get_engine(), expire_on_commit=False) as session:
         with session.begin():
@@ -323,8 +352,10 @@ def load_replay(
 ) -> ReplayBatch:
     with Session(get_engine(), expire_on_commit=False) as session:
         with session.begin():
-            match = _match_for_update(session, match_id)
-            advance_locked(session, match, now)
+            match = session.scalar(select(Match).where(Match.id == match_id))
+            if match is None:
+                raise MatchNotFound(match_id)
+            match = advance_if_due(session, match, now)
             balls = session.scalars(
                 select(Ball)
                 .where(Ball.match_id == match_id, Ball.seq > since)
@@ -338,7 +369,7 @@ def load_replay(
                 balls=list(balls),
                 chats=[],
                 earliest_seq=earliest_seq,
-                latest_seq=match.last_seq,
+                latest_seq=max(match.last_seq, balls[-1].seq if balls else 0),
                 latest_chat_seq=latest_chat_seq,
                 replay_expired=earliest_seq is not None and since < earliest_seq - 1,
                 latest_commentary_seq=match.last_commentary_seq,
@@ -354,8 +385,10 @@ def poll_match(
 ) -> ReplayBatch:
     with Session(get_engine(), expire_on_commit=False) as session:
         with session.begin():
-            match = _match_for_update(session, match_id)
-            advance_locked(session, match, now)
+            match = session.scalar(select(Match).where(Match.id == match_id))
+            if match is None:
+                raise MatchNotFound(match_id)
+            match = advance_if_due(session, match, now)
             balls = session.scalars(
                 select(Ball)
                 .where(Ball.match_id == match_id, Ball.seq > since)
@@ -410,11 +443,17 @@ def poll_match(
                 balls=list(balls),
                 chats=list(chats),
                 earliest_seq=earliest_seq,
-                latest_seq=match.last_seq,
-                latest_chat_seq=match.last_chat_seq,
+                latest_seq=max(match.last_seq, balls[-1].seq if balls else 0),
+                latest_chat_seq=max(
+                    match.last_chat_seq,
+                    chats[-1].seq if chats else 0,
+                ),
                 replay_expired=earliest_seq is not None and since < earliest_seq - 1,
                 commentaries=commentaries,
-                latest_commentary_seq=match.last_commentary_seq,
+                latest_commentary_seq=max(
+                    match.last_commentary_seq,
+                    commentaries[-1].commentary_seq if commentaries else 0,
+                ),
             )
 
 
