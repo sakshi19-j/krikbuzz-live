@@ -70,7 +70,10 @@ def _gemini_client(api_key: str) -> genai.Client:
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=int(AI_TIMEOUT_SECONDS * 1000),
-            retry_options=types.HttpRetryOptions(attempts=1),
+            retry_options=types.HttpRetryOptions(
+                attempts=1,
+                http_status_codes=[408],
+            ),
         ),
     )
 

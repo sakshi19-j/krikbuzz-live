@@ -74,6 +74,7 @@ def test_gemini_client_disables_retries_and_uses_bounded_timeout(monkeypatch):
     options = create_client.call_args.kwargs["http_options"]
     assert options.timeout == 2000
     assert options.retry_options.attempts == 1
+    assert options.retry_options.http_status_codes == [408]
 
 
 def test_gemini_interactions_api_error_falls_back_to_groq(monkeypatch):
