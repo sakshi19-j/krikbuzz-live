@@ -517,15 +517,6 @@ def post_chat(
         )
     user_id = user.id
     session.rollback()
-    if session.get(Match, match_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    if _recent_chat_count(session, user_id) >= 5:
-        session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Chat rate limit exceeded. Try again shortly.",
-        )
-    session.rollback()
     if not moderate_message(payload.text):
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
