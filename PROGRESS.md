@@ -6,7 +6,7 @@
 - [x] Phase 1 - Create the project skeleton, configuration, and local development workflow.
 - [x] Phase 2 - Implement FastAPI, database schema, authentication, match scoring, and contract endpoints.
 - [x] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
-- [ ] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
+- [x] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
 - [ ] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
 - [ ] Phase 6 — Add focused unit/contract tests, load test, README, and architecture documentation.
 - [ ] Phase 7 — Validate integrations and deploy to Vercel; verify live WebSockets and report real load-test results.
@@ -52,6 +52,15 @@
 - Applied migration `2df48d8e55a3` to Supabase. A disposable SQLite upgrade and Alembic drift check passed; Supabase is at the same revision and `alembic check` reports no schema changes.
 - Verification: `npm run test:api` passed (31 tests); backend compilation, frontend build/lint, and local WebSocket route/replay tests passed. Pytest reports the existing upstream Starlette/httpx deprecation warning.
 - Deployment and live-link WebSocket/load verification remain for phase 7; automatic client reconnect is part of phase 5.
+
+## Phase 4 - AI features
+
+- Added Gemini Interactions API and Groq fallback for AI-moderated chat, fixed-intent Ask classification, and cached batched commentary. Ball delivery and template commentary remain immediate and do not wait for AI.
+- Updated `google-genai` to `>=2.0,<3` after Google's current SDK returned HTTP 400 on the legacy SDK. Installed SDK 2.34.0; added focused tests for its Interactions request shape and API-error fallback.
+- `/ask` only classifies into the fixed intents; response values are computed from database rows. Moderation rejects blocklist matches immediately and fails closed if AI providers are unavailable.
+- Applied migration `a8c39d5e60f1` to Supabase. A disposable SQLite upgrade and `alembic check` passed; Supabase is at the new head and `alembic check` reports no drift.
+- Verification: `npm run test:api` passed (39 tests), backend compilation passed, and frontend build/lint passed. One upstream Starlette/httpx deprecation warning remains.
+- A real Gemini v2 request timed out even with a 25-second diagnostic timeout, so direct Gemini availability is **not verified**. The real Gemini-first request did fall back successfully to Groq and returned the expected `score` intent. Retest Gemini during integration/deployment verification; no key values were displayed.
 
 ## Delivery notes
 

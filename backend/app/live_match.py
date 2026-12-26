@@ -1,8 +1,9 @@
 from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_engine
@@ -12,6 +13,9 @@ from app.scoring import Delivery, ExtraType, Scoreboard
 BALL_INTERVAL_SECONDS = 2.5
 MAX_BACKFILL_PER_ADVANCE = 120
 RETAINED_LOOPS = 20
+COMMENTARY_BATCH_SIZE = 8
+COMMENTARY_RETRY_SECONDS = 30
+COMMENTARY_CLAIM_SECONDS = 30
 RUN_PATTERN = (0, 1, 0, 4, 0, 1, 2, 0, 6, 1, 0, 0, 1, 0, 2, 4, 0, 1, 0, 0, 1, 2, 0, 1)
 EXTRAS_BEFORE = {
     11: Delivery(bat_runs=0, extra_runs=1, extra_type=ExtraType.WIDE),
@@ -133,6 +137,13 @@ class ChatEvent:
 
 
 @dataclass(frozen=True)
+class CommentaryEvent:
+    seq: int
+    commentary_seq: int
+    text: str
+
+
+@dataclass(frozen=True)
 class ReplayBatch:
     balls: list[Ball]
     chats: list[ChatEvent]
@@ -140,6 +151,8 @@ class ReplayBatch:
     latest_seq: int
     latest_chat_seq: int
     replay_expired: bool
+    commentaries: list[CommentaryEvent] = field(default_factory=list)
+    latest_commentary_seq: int = 0
 
 
 def _utc(value: datetime) -> datetime:
@@ -222,6 +235,23 @@ def _score_completed_overs(
             prediction.scored_at = scored_at
 
 
+def _template_commentary(delivery: DemoDelivery) -> str:
+    total_runs = delivery.bat_runs + delivery.extra_runs
+    if delivery.wicket:
+        return f"{delivery.batter} is out; {delivery.bowler} takes a wicket."
+    if delivery.extra_type == ExtraType.WIDE.value:
+        return f"Wide ball; {total_runs} run(s) added."
+    if delivery.extra_type == ExtraType.NO_BALL.value:
+        return f"No-ball; {total_runs} run(s) added."
+    if delivery.bat_runs == 6:
+        return f"{delivery.batter} launches it for six."
+    if delivery.bat_runs == 4:
+        return f"{delivery.batter} finds the boundary for four."
+    if total_runs == 0:
+        return f"Dot ball from {delivery.bowler}."
+    return f"{delivery.batter} takes {total_runs} run(s)."
+
+
 def advance_locked(
     session: Session,
     match: Match,
@@ -257,6 +287,7 @@ def advance_locked(
                 extra_type=delivery.extra_type,
                 runs_completed=delivery.runs_completed,
                 wicket=delivery.wicket,
+                template_commentary=_template_commentary(delivery),
             )
         )
 
@@ -310,6 +341,7 @@ def load_replay(
                 latest_seq=match.last_seq,
                 latest_chat_seq=latest_chat_seq,
                 replay_expired=earliest_seq is not None and since < earliest_seq - 1,
+                latest_commentary_seq=match.last_commentary_seq,
             )
 
 
@@ -318,6 +350,7 @@ def poll_match(
     since: int,
     chat_since: int,
     now: datetime | None = None,
+    commentary_since: int = 0,
 ) -> ReplayBatch:
     with Session(get_engine(), expire_on_commit=False) as session:
         with session.begin():
@@ -351,6 +384,25 @@ def poll_match(
                 )
                 for row in chat_rows
             ]
+            commentary_rows = session.scalars(
+                select(Ball)
+                .where(
+                    Ball.match_id == match_id,
+                    Ball.ai_commentary_seq > commentary_since,
+                    Ball.ai_commentary.is_not(None),
+                )
+                .order_by(Ball.ai_commentary_seq)
+            ).all()
+            commentaries = []
+            for ball in commentary_rows:
+                if ball.ai_commentary_seq is not None and ball.ai_commentary is not None:
+                    commentaries.append(
+                        CommentaryEvent(
+                            seq=ball.seq,
+                            commentary_seq=ball.ai_commentary_seq,
+                            text=ball.ai_commentary,
+                        )
+                    )
             earliest_seq = session.scalar(
                 select(func.min(Ball.seq)).where(Ball.match_id == match_id)
             )
@@ -361,4 +413,121 @@ def poll_match(
                 latest_seq=match.last_seq,
                 latest_chat_seq=match.last_chat_seq,
                 replay_expired=earliest_seq is not None and since < earliest_seq - 1,
+                commentaries=commentaries,
+                latest_commentary_seq=match.last_commentary_seq,
             )
+
+
+def _reserve_commentary_batch(
+    match_id: str,
+) -> tuple[str, list[dict[str, int | str | bool]]]:
+    if match_id != "demo":
+        return str(uuid4()), []
+
+    now = datetime.now(timezone.utc)
+    claim_token = str(uuid4())
+    with Session(get_engine(), expire_on_commit=False) as session:
+        with session.begin():
+            _match_for_update(session, match_id)
+            deliveries = session.scalars(
+                select(Ball)
+                .where(
+                    Ball.match_id == match_id,
+                    Ball.ai_commentary.is_(None),
+                    or_(
+                        Ball.commentary_claimed_until.is_(None),
+                        Ball.commentary_claimed_until < now,
+                    ),
+                    or_(
+                        Ball.commentary_retry_after.is_(None),
+                        Ball.commentary_retry_after <= now,
+                    ),
+                )
+                .order_by(Ball.seq)
+                .limit(COMMENTARY_BATCH_SIZE)
+                .with_for_update(skip_locked=True)
+            ).all()
+            if not deliveries:
+                return claim_token, []
+
+            claimed_until = now + timedelta(seconds=COMMENTARY_CLAIM_SECONDS)
+            payload = [
+                {
+                    "seq": ball.seq,
+                    "innings": ball.innings,
+                    "over": ball.over,
+                    "legal_ball_number": ball.legal_ball_number,
+                    "batter": ball.batter,
+                    "bowler": ball.bowler,
+                    "bat_runs": ball.bat_runs,
+                    "extra_runs": ball.extra_runs,
+                    "extra_type": ball.extra_type,
+                    "wicket": ball.wicket,
+                }
+                for ball in deliveries
+            ]
+            for ball in deliveries:
+                ball.commentary_claim_token = claim_token
+                ball.commentary_claimed_until = claimed_until
+            session.flush()
+            return claim_token, payload
+
+
+def _release_commentary_claim(claim_token: str) -> None:
+    now = datetime.now(timezone.utc)
+    with Session(get_engine(), expire_on_commit=False) as session:
+        with session.begin():
+            claimed = session.scalars(
+                select(Ball).where(Ball.commentary_claim_token == claim_token)
+            ).all()
+            for ball in claimed:
+                ball.commentary_claim_token = None
+                ball.commentary_claimed_until = None
+                ball.commentary_retry_after = now + timedelta(
+                    seconds=COMMENTARY_RETRY_SECONDS
+                )
+
+
+def generate_pending_commentary(match_id: str) -> int:
+    from app.ai import (
+        AIConfigurationError,
+        AIProviderUnavailable,
+        AIResponseError,
+        generate_commentary_batch,
+    )
+
+    claim_token, deliveries = _reserve_commentary_batch(match_id)
+    if not deliveries:
+        return 0
+
+    try:
+        result = generate_commentary_batch(deliveries)
+    except (AIConfigurationError, AIProviderUnavailable, AIResponseError):
+        _release_commentary_claim(claim_token)
+        raise
+
+    lines_by_seq = {line.seq: line.text for line in result.lines}
+    with Session(get_engine(), expire_on_commit=False) as session:
+        with session.begin():
+            match = _match_for_update(session, match_id)
+            claimed = session.scalars(
+                select(Ball)
+                .where(
+                    Ball.match_id == match_id,
+                    Ball.commentary_claim_token == claim_token,
+                )
+                .order_by(Ball.seq)
+                .with_for_update()
+            ).all()
+            if [ball.seq for ball in claimed] != list(lines_by_seq):
+                raise AIResponseError("The commentary claim changed before it could be saved.")
+
+            for ball in claimed:
+                ball.ai_commentary = lines_by_seq[ball.seq]
+                match.last_commentary_seq += 1
+                ball.ai_commentary_seq = match.last_commentary_seq
+                ball.commentary_claim_token = None
+                ball.commentary_claimed_until = None
+                ball.commentary_retry_after = None
+
+    return len(lines_by_seq)

@@ -73,6 +73,8 @@ class BallResponse(BaseModel):
     runs_completed: int
     wicket: bool
     total_runs: int
+    template_commentary: str | None = None
+    ai_commentary: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -108,6 +110,22 @@ class ChatRequest(BaseModel):
         if not text:
             raise ValueError("Chat text cannot be blank.")
         return text
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=400)
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, value: str) -> str:
+        question = value.strip()
+        if not question:
+            raise ValueError("Question cannot be blank.")
+        return question
+
+
+class AskResponse(BaseModel):
+    answer: str
 
 
 class ChatResponse(BaseModel):

@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
+from app.ai import CommentaryBatch, CommentaryLine
 from app.live_match import (
     BALL_INTERVAL_SECONDS,
     DELIVERIES_PER_LOOP,
@@ -10,6 +11,7 @@ from app.live_match import (
     RETAINED_LOOPS,
     advance_locked,
     due_sequence,
+    generate_pending_commentary,
 )
 from app.models import Ball, Match
 from app.models import Prediction, User
@@ -59,6 +61,7 @@ def test_advance_caps_backfill_and_repeated_calls_do_not_duplicate(test_engine):
             first = advance_locked(session, match, now)
             assert len(first) == MAX_BACKFILL_PER_ADVANCE
             assert match.last_seq == MAX_BACKFILL_PER_ADVANCE
+            assert all(ball.template_commentary for ball in first)
 
             second = advance_locked(session, match, now)
             third = advance_locked(session, match, now)
@@ -127,6 +130,56 @@ def test_advance_retains_only_the_configured_number_of_loops(test_engine):
         rows = session.query(Ball.loop_no).order_by(Ball.loop_no).all()
 
     assert [row.loop_no for row in rows] == [RETAINED_LOOPS - 1, RETAINED_LOOPS]
+
+
+def test_ai_commentary_is_batched_cached_and_not_regenerated(test_engine, monkeypatch):
+    monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
+    calls: list[list[dict[str, int | str | bool]]] = []
+
+    def fake_generate(deliveries: list[dict[str, int | str | bool]]) -> CommentaryBatch:
+        calls.append(deliveries)
+        return CommentaryBatch(
+            lines=[
+                CommentaryLine(seq=int(delivery["seq"]), text="AI line.")
+                for delivery in deliveries
+            ]
+        )
+
+    monkeypatch.setattr("app.ai.generate_commentary_batch", fake_generate)
+    with Session(test_engine) as session, session.begin():
+        session.add(_match(datetime.now(timezone.utc), last_seq=2))
+        session.add_all(
+            [
+                Ball(
+                    match_id="demo",
+                    seq=seq,
+                    loop_no=0,
+                    innings=1,
+                    over=1,
+                    legal_ball_number=seq,
+                    batter="A",
+                    bowler="B",
+                    bat_runs=1,
+                    extra_runs=0,
+                    extra_type="none",
+                    runs_completed=1,
+                    wicket=False,
+                    template_commentary="One run.",
+                )
+                for seq in (1, 2)
+            ]
+        )
+
+    assert generate_pending_commentary("demo") == 2
+    assert generate_pending_commentary("demo") == 0
+    with Session(test_engine) as session:
+        saved = session.query(Ball).order_by(Ball.seq).all()
+        match = session.get(Match, "demo")
+
+    assert len(calls) == 1
+    assert [ball.ai_commentary for ball in saved] == ["AI line.", "AI line."]
+    assert [ball.ai_commentary_seq for ball in saved] == [1, 2]
+    assert match is not None and match.last_commentary_seq == 2
 
 
 def test_completed_over_scores_predictions_exactly_once(test_engine):

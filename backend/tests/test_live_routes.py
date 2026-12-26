@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.ai import moderate_message
 from app.auth import create_access_token
 from app.models import ChatMessage, Match, Prediction, User
 
@@ -68,9 +69,10 @@ def test_prediction_is_for_the_upcoming_over_and_locks_at_its_first_ball(
     assert locked.status_code == 409
 
 
-def test_chat_blocklist_and_database_rate_limit(api_client, test_engine):
+def test_chat_blocklist_and_database_rate_limit(api_client, test_engine, monkeypatch):
     _add_demo(test_engine, datetime.now(timezone.utc))
     headers = {"Authorization": f"Bearer {_signup(api_client)}"}
+    monkeypatch.setattr("app.routes.moderate_message", lambda text: True)
 
     blocked = api_client.post(
         "/api/matches/demo/chat",
@@ -98,6 +100,34 @@ def test_chat_blocklist_and_database_rate_limit(api_client, test_engine):
     assert limited.status_code == 429
     with Session(test_engine) as session:
         assert session.scalar(select(func.count()).select_from(ChatMessage)) == 5
+
+
+def test_ai_moderation_rejects_abuse_and_fails_closed_without_provider_keys(
+    api_client, test_engine, monkeypatch
+):
+    _add_demo(test_engine, datetime.now(timezone.utc))
+    headers = {"Authorization": f"Bearer {_signup(api_client)}"}
+    monkeypatch.setattr("app.routes.moderate_message", lambda text: False)
+
+    rejected = api_client.post(
+        "/api/matches/demo/chat",
+        json={"text": "An abusive but not blocklisted message"},
+        headers=headers,
+    )
+    assert rejected.status_code == 422
+
+    monkeypatch.setattr("app.routes.moderate_message", moderate_message)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    unavailable = api_client.post(
+        "/api/matches/demo/chat",
+        json={"text": "A normal cricket comment"},
+        headers=headers,
+    )
+
+    assert unavailable.status_code == 503
+    with Session(test_engine) as session:
+        assert session.scalar(select(func.count()).select_from(ChatMessage)) == 0
 
 
 def test_manual_simulation_requires_admin_role(api_client, test_engine):
@@ -160,3 +190,60 @@ def test_leaderboard_orders_scored_predictions_and_omits_pending_users(
         (entry["rank"], entry["name"], entry["points"])
         for entry in response.json()["entries"]
     ] == [(1, "Ari", 10), (2, "Bo", 3)]
+
+
+def test_ask_uses_database_values_after_fixed_intent_classification(
+    api_client, test_engine, monkeypatch
+):
+    from app.models import Ball
+
+    _add_demo(test_engine, datetime.now(timezone.utc))
+    with Session(test_engine) as session, session.begin():
+        match = session.scalar(select(Match).where(Match.id == "demo"))
+        assert match is not None
+        match.last_seq = 2
+        session.add_all(
+            [
+                Ball(
+                    match_id="demo",
+                    seq=1,
+                    loop_no=0,
+                    innings=1,
+                    over=1,
+                    legal_ball_number=1,
+                    batter="A",
+                    bowler="B",
+                    bat_runs=4,
+                    extra_runs=0,
+                    extra_type="none",
+                    runs_completed=0,
+                    wicket=False,
+                ),
+                Ball(
+                    match_id="demo",
+                    seq=2,
+                    loop_no=0,
+                    innings=1,
+                    over=1,
+                    legal_ball_number=2,
+                    batter="A",
+                    bowler="B",
+                    bat_runs=0,
+                    extra_runs=1,
+                    extra_type="wide",
+                    runs_completed=0,
+                    wicket=False,
+                ),
+            ]
+        )
+    monkeypatch.setattr("app.routes.classify_match_question", lambda question: "score")
+
+    response = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "What is the score?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "Harbor Hawks are 5/0 after 0.1 overs (run rate 30.00)."
+    }

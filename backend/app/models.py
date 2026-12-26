@@ -54,6 +54,9 @@ class Match(Base):
     current_loop: Mapped[int] = mapped_column(Integer, default=0)
     last_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_chat_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_commentary_seq: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -93,6 +96,16 @@ class Ball(Base):
     extra_type: Mapped[str] = mapped_column(String(16), default="none")
     runs_completed: Mapped[int] = mapped_column(Integer, default=0)
     wicket: Mapped[bool] = mapped_column(Boolean, default=False)
+    template_commentary: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    ai_commentary: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    ai_commentary_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    commentary_claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    commentary_claimed_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    commentary_retry_after: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

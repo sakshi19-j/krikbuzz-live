@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 
-from app.live_match import ChatEvent, ReplayBatch
+from app.live_match import ChatEvent, CommentaryEvent, ReplayBatch
 from app.live_ws import LiveMatchManager
 from app.models import Ball, Match
 
@@ -35,7 +35,7 @@ class FakeWebSocket:
 
     async def send_json(self, message: dict[str, object]) -> None:
         self.messages.append(message)
-        if len(self.messages) >= 4:
+        if len(self.messages) >= 5:
             self.ready.set()
 
     async def close(self, code: int, reason: str) -> None:
@@ -45,7 +45,7 @@ class FakeWebSocket:
 def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
     monkeypatch,
 ):
-    state = {"latest": 2, "chat": 1, "published": False}
+    state = {"latest": 2, "chat": 1, "commentary": 0, "published": False}
     balls = [_ball(seq) for seq in (1, 2, 3)]
 
     def fake_replay(match_id: str, since: int) -> ReplayBatch:
@@ -56,11 +56,14 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
             latest_seq=state["latest"],
             latest_chat_seq=state["chat"],
             replay_expired=False,
+            latest_commentary_seq=state["commentary"],
         )
 
-    def fake_poll(match_id: str, since: int, chat_since: int) -> ReplayBatch:
+    def fake_poll(
+        match_id: str, since: int, chat_since: int, **kwargs: int
+    ) -> ReplayBatch:
         if not state["published"]:
-            state.update(latest=3, chat=2, published=True)
+            state.update(latest=3, chat=2, commentary=1, published=True)
             return ReplayBatch(
                 balls=[balls[2]],
                 chats=[ChatEvent(seq=2, user_id="fan", name="Fan", text="Go!")],
@@ -68,6 +71,10 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
                 latest_seq=3,
                 latest_chat_seq=2,
                 replay_expired=False,
+                commentaries=[
+                    CommentaryEvent(seq=1, commentary_seq=1, text="A line.")
+                ],
+                latest_commentary_seq=1,
             )
         return ReplayBatch(
             balls=[],
@@ -76,10 +83,12 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
             latest_seq=state["latest"],
             latest_chat_seq=state["chat"],
             replay_expired=False,
+            latest_commentary_seq=state["commentary"],
         )
 
     monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
     monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
+    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
 
     async def scenario() -> None:
         manager = LiveMatchManager()
@@ -92,6 +101,7 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
             ("ball", 2),
             ("ball", 3),
             ("chat", 2),
+            ("commentary", 1),
         ]
 
         reconnected = FakeWebSocket()
@@ -116,6 +126,7 @@ def test_websocket_route_replays_database_balls_and_accepts_reconnect_cursor(
 
     monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
     monkeypatch.setattr("app.routes.live_match_manager", LiveMatchManager())
+    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
     with Session(test_engine) as session, session.begin():
         session.add(
             Match(
@@ -160,6 +171,7 @@ def test_websocket_signals_when_replay_cursor_predates_retention(monkeypatch):
             replay_expired=False,
         ),
     )
+    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
 
     async def scenario() -> None:
         manager = LiveMatchManager()
@@ -182,6 +194,8 @@ def test_websocket_signals_when_replay_cursor_predates_retention(monkeypatch):
                 "runs_completed": 101,
                 "wicket": False,
                 "total_runs": 101,
+                "template_commentary": None,
+                "ai_commentary": None,
             },
         ]
         task = manager._poll_task

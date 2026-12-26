@@ -14,6 +14,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.ai import (
+    classify_match_question,
+    moderate_message,
+)
 from app.auth import (
     AuthConfigurationError,
     create_access_token,
@@ -30,6 +34,8 @@ from app.models import Ball, ChatMessage, Match, Prediction, User, UserRole
 from app.moderation import is_blocklisted
 from app.schemas import (
     AuthResponse,
+    AskRequest,
+    AskResponse,
     BallListResponse,
     ChatRequest,
     ChatResponse,
@@ -262,9 +268,18 @@ def get_leaderboard(
     match_id: str,
     session: Session = Depends(get_session),
 ) -> LeaderboardResponse:
-    if session.get(Match, match_id) is None:
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    advance_locked(session, match)
+    session.commit()
 
+    return _leaderboard_response(session, match_id)
+
+
+def _leaderboard_response(session: Session, match_id: str) -> LeaderboardResponse:
     rows = session.execute(
         select(
             User.id,
@@ -291,6 +306,101 @@ def get_leaderboard(
     return LeaderboardResponse(entries=entries)
 
 
+@router.post("/api/matches/{match_id}/ask", response_model=AskResponse)
+def ask_match(
+    match_id: str,
+    payload: AskRequest,
+    session: Session = Depends(get_session),
+) -> AskResponse:
+    if session.get(Match, match_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    session.rollback()
+
+    intent = classify_match_question(payload.question)
+    if intent == "unsupported":
+        return AskResponse(
+            answer="I can answer questions about the score, current over, last ball, or leaderboard."
+        )
+
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    advance_locked(session, match)
+    session.commit()
+
+    latest_ball = session.scalar(
+        select(Ball)
+        .where(Ball.match_id == match_id)
+        .order_by(Ball.seq.desc())
+        .limit(1)
+    )
+    if intent == "leaderboard":
+        entries = _leaderboard_response(session, match_id).entries
+        if not entries:
+            return AskResponse(answer="There are no completed predictions yet.")
+        top_entries = entries[:5]
+        summary = "; ".join(
+            f"{entry.name}: {entry.points} points" for entry in top_entries
+        )
+        return AskResponse(answer=f"Leaderboard: {summary}.")
+
+    if latest_ball is None:
+        return AskResponse(answer="No deliveries have been recorded yet.")
+    if intent == "current_over":
+        return AskResponse(
+            answer=(
+                f"Innings {latest_ball.innings}, over {latest_ball.over}; "
+                f"the latest delivery was ball {latest_ball.legal_ball_number}."
+            )
+        )
+    if intent == "last_ball":
+        outcome = "wicket" if latest_ball.wicket else f"{latest_ball.total_runs} run(s)"
+        if latest_ball.extra_type != "none":
+            outcome = f"{latest_ball.extra_type.replace('_', ' ')}; {outcome}"
+        return AskResponse(
+            answer=(
+                f"Ball {latest_ball.seq}: {latest_ball.batter} faced "
+                f"{latest_ball.bowler}; {outcome}."
+            )
+        )
+
+    deliveries = session.scalars(
+        select(Ball).where(
+            Ball.match_id == match_id,
+            Ball.loop_no == latest_ball.loop_no,
+            Ball.innings == latest_ball.innings,
+        )
+    ).all()
+    runs = sum(ball.total_runs for ball in deliveries)
+    wickets = sum(ball.wicket for ball in deliveries)
+    legal_balls = sum(
+        ball.extra_type not in {"wide", "no_ball"} for ball in deliveries
+    )
+    overs = f"{legal_balls // 6}.{legal_balls % 6}"
+    run_rate = runs * 6 / legal_balls if legal_balls else 0.0
+    batting_team = match.home_team if latest_ball.innings == 1 else match.away_team
+    return AskResponse(
+        answer=(
+            f"{batting_team} are {runs}/{wickets} after {overs} overs "
+            f"(run rate {run_rate:.2f})."
+        )
+    )
+
+
+def _recent_chat_count(session: Session, user_id: str) -> int:
+    database_now = session.scalar(select(func.now()))
+    cutoff = database_now - timedelta(seconds=10)
+    count = session.scalar(
+        select(func.count(ChatMessage.id)).where(
+            ChatMessage.user_id == user_id,
+            ChatMessage.created_at > cutoff,
+        )
+    )
+    return int(count or 0)
+
+
 @router.post(
     "/api/matches/{match_id}/chat",
     response_model=ChatResponse,
@@ -307,6 +417,22 @@ def post_chat(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail="Message was rejected by moderation.",
         )
+    user_id = user.id
+    session.rollback()
+    if session.get(Match, match_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    if _recent_chat_count(session, user_id) >= 5:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Chat rate limit exceeded. Try again shortly.",
+        )
+    session.rollback()
+    if not moderate_message(payload.text):
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail="Message was rejected by moderation.",
+        )
 
     match = session.scalar(
         select(Match).where(Match.id == match_id).with_for_update()
@@ -316,20 +442,12 @@ def post_chat(
     advance_locked(session, match)
 
     locked_user = session.scalar(
-        select(User).where(User.id == user.id).with_for_update()
+        select(User).where(User.id == user_id).with_for_update()
     )
     if locked_user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User no longer exists.")
 
-    database_now = session.scalar(select(func.now()))
-    cutoff = database_now - timedelta(seconds=10)
-    recent_count = session.scalar(
-        select(func.count(ChatMessage.id)).where(
-            ChatMessage.user_id == locked_user.id,
-            ChatMessage.created_at > cutoff,
-        )
-    )
-    if int(recent_count or 0) >= 5:
+    if _recent_chat_count(session, locked_user.id) >= 5:
         session.commit()
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

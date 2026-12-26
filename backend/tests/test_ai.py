@@ -1,0 +1,104 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.ai import (
+    AIConfigurationError,
+    AIProviderUnavailable,
+    AIResponseError,
+    CommentaryBatch,
+    QuestionClassification,
+    generate_commentary_batch,
+    generate_text,
+)
+from google.genai._interactions import APIError as GeminiInteractionsAPIError
+
+
+def test_structured_ai_output_falls_back_to_groq(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+
+    def gemini_failure(*args):
+        raise AIResponseError("invalid response")
+
+    monkeypatch.setattr("app.ai._call_gemini", gemini_failure)
+    monkeypatch.setattr(
+        "app.ai._call_groq",
+        lambda *args: '{"intent":"score"}',
+    )
+
+    result = generate_text("system", "question", QuestionClassification)
+
+    assert result.intent == "score"
+
+
+def test_gemini_uses_interactions_structured_output(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    create = Mock(return_value=SimpleNamespace(output_text='{"intent":"score"}'))
+    client = SimpleNamespace(
+        interactions=SimpleNamespace(create=create),
+    )
+    monkeypatch.setattr("app.ai._gemini_client", lambda _api_key: client)
+
+    result = generate_text("system prompt", "user prompt", QuestionClassification)
+
+    assert result.intent == "score"
+    request = create.call_args.kwargs
+    assert request["input"] == "user prompt"
+    assert request["system_instruction"] == "system prompt"
+    assert request["store"] is False
+    assert request["response_format"]["schema"] == QuestionClassification.model_json_schema()
+
+
+def test_gemini_interactions_api_error_falls_back_to_groq(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+
+    def gemini_failure(*args):
+        raise GeminiInteractionsAPIError("Gemini API unavailable", request=None, body=None)
+
+    monkeypatch.setattr("app.ai._call_gemini", gemini_failure)
+    monkeypatch.setattr("app.ai._call_groq", lambda *args: '{"intent":"score"}')
+
+    result = generate_text("system", "question", QuestionClassification)
+
+    assert result.intent == "score"
+
+
+def test_ai_configuration_and_provider_failures_are_explicit(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(AIConfigurationError):
+        generate_text("system", "prompt")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    def gemini_failure(*args):
+        raise AIResponseError("no output")
+
+    monkeypatch.setattr("app.ai._call_gemini", gemini_failure)
+    with pytest.raises(AIProviderUnavailable):
+        generate_text("system", "prompt")
+
+
+def test_commentary_batch_requires_exact_delivery_sequence(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "app.ai._call_groq",
+        lambda *args: '{"lines":[{"seq":4,"text":"A clean strike."}]}',
+    )
+
+    result = generate_commentary_batch([{"seq": 4, "bat_runs": 4}])
+
+    assert isinstance(result, CommentaryBatch)
+    assert result.lines[0].seq == 4
+
+    monkeypatch.setattr(
+        "app.ai._call_groq",
+        lambda *args: '{"lines":[{"seq":5,"text":"A clean strike."}]}',
+    )
+    with pytest.raises(AIResponseError, match="sequence"):
+        generate_commentary_batch([{"seq": 4, "bat_runs": 4}])
