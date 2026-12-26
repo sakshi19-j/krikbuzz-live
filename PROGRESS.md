@@ -7,7 +7,7 @@
 - [x] Phase 2 - Implement FastAPI, database schema, authentication, match scoring, and contract endpoints.
 - [x] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
 - [x] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
-- [ ] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
+- [x] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
 - [ ] Phase 6 — Add focused unit/contract tests, load test, README, and architecture documentation.
 - [ ] Phase 7 — Validate integrations and deploy to Vercel; verify live WebSockets and report real load-test results.
 - [ ] Phase 8 — Only after earlier checks pass, add and verify the PWA offline scorecard and voice Ask.
@@ -61,6 +61,15 @@
 - Applied migration `a8c39d5e60f1` to Supabase. A disposable SQLite upgrade and `alembic check` passed; Supabase is at the new head and `alembic check` reports no drift.
 - Verification: `npm run test:api` passed (39 tests), backend compilation passed, and frontend build/lint passed. One upstream Starlette/httpx deprecation warning remains.
 - A real Gemini v2 request timed out even with a 25-second diagnostic timeout, so direct Gemini availability is **not verified**. The real Gemini-first request did fall back successfully to Groq and returned the expected `score` intent. Retest Gemini during integration/deployment verification; no key values were displayed.
+
+## Phase 5 - Live client
+
+- Replaced the starter page with a mobile-first match centre: scoreboard, legal-ball overs/run rate, ordered delivery commentary, live/reconnecting status, next-over predictions, moderated chat, Ask, leaderboard, fan signup/login, and admin due-ball control.
+- The client replays and deduplicates ball sequences, requests missing balls if a gap is observed, handles retention resets, and automatically reconnects with the last sequence cursor. Chat and prediction actions send Bearer tokens only from in-memory session state.
+- Added loading, empty, and actionable error states; labelled inputs, semantic sections/lists, live announcements, visible keyboard focus, reduced-motion styling, and responsive layouts.
+- Verification: `npm run build` and `npm run lint` passed. Browser checks against the local Supabase-backed app showed a changing live score and feed; 390px mobile and 1365px desktop had no horizontal overflow. Mocked browser flows verified login, chat, Ask, and prediction UI without writing test accounts or messages to Supabase. Mocked health failure and empty-match responses showed their expected UI states.
+- Restarting the local API caused the client to reconnect using its last ball cursor (`since=2062`); the feed resumed with ordered increasing sequences and the live status returned to connected.
+- During the initial catch-up of an older seeded match, local API requests intermittently hit the configured two-connection SQLAlchemy pool timeout and returned HTTP 500. After clock catch-up completed, requests returned 200 and the feed recovered. Investigate this under load testing before live deployment.
 
 ## Delivery notes
 
