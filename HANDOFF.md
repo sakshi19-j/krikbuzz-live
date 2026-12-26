@@ -3,9 +3,10 @@
 ## Current state
 
 - Phase 7 is still in progress; Phase 8 must remain deferred until live acceptance passes.
-- Vercel reports commit `3ab010d` as Production/Ready. The public health endpoint returned HTTP 200.
-- The latest valid 50-client run observed balls 4942–4954, zero missing deliveries, no sequence errors, and successful reconnect replay. Max insertion-to-client latency was 2,492.92 ms and p95 was 2,290.10 ms, exceeding the required 1,000 ms limit. An intervening 30-second run observed no new balls.
-- The supplied Vercel traceback identifies `psycopg.errors.QueryCanceled`: Postgres canceled a statement waiting for a tuple lock in `matches`. Logs also report SQLAlchemy pool timeouts, WebSocket poll/replay failures, a 300-second function timeout, and Gemini HTTP 429. The traceback shows the old `FOR UPDATE` leaderboard query, unlike current source; recheck deployment/log correlation after the next push.
+- The user confirms Vercel Production is commit `89c74b2`/Ready. The public health endpoint returned HTTP 200.
+- The latest 50-client run observed balls 6460–6473, zero missing deliveries, no sequence errors, and successful reconnect replay. The script reported max/p95 database-`created_at`-to-client latency of 13,475.60/9,361.08 ms. These are not reliable latency acceptance values because they subtract timestamps from different machines whose clocks were not established as aligned. Replay correctness was checked separately; replay latency was not measured.
+- The user says Vercel dashboard times are IST (UTC+5:30) and the supplied logs belong to `89c74b2`. The supplied `list_matches` traceback still reports `QueuePool limit of size 1 overflow 0` even though this commit configures pool size 2. Record this as an unexplained runtime discrepancy; do not tune further.
+- No one-clock end-to-end latency result or per-poll, per-query, and per-broadcast durations are available. The 1-second latency requirement is therefore unverified, not passed. Do not compare local, database, HTTP `Date`, request-ID, or dashboard wall-clock readings as if they shared a clock.
 
 ## Latest pushed changes and validation
 
@@ -15,7 +16,7 @@
 - Rotate server WebSockets after 270 seconds; the client reconnects with its latest ball sequence.
 - Back off rate-limited AI providers per process, honor numeric `Retry-After`, and fall through to Groq immediately when Gemini returns 429.
 - Preserve the WebSocket join-replay cursor fix from `3ab010d`.
-- Commit `6468e90` is deployed as Production/Ready. Its one-connection pool caused `QueuePool limit of size 1 overflow 0` in `list_matches` and `list_balls`; current local source restores pool size 2. The correction passes the full 49-test suite but is not yet pushed.
+- Commit `6468e90` was confirmed Production/Ready. Its one-connection pool caused `QueuePool limit of size 1 overflow 0` in `list_matches` and `list_balls`; commit `89c74b2` restores pool size 2 and passes the full 49-test suite. The latest supplied production trace still shows pool size 1.
 
 ## Local verification
 
@@ -23,10 +24,12 @@
 - Python compilation and `git diff --check`: passed.
 - `npm run build` and `npm run lint`: passed.
 
-## Next steps
+## Current verification requested
 
-1. Push the corrective two-connection pool change.
-2. Wait for Vercel and confirm the new Production deployment commit.
-3. Rerun `python scripts\loadtest.py https://krikbuzz-live-ten-sepia.vercel.app` with its default 50 clients and 1,000 ms threshold.
-4. Do not claim acceptance until balls arrive, there are zero gaps/missing deliveries, reconnect replay succeeds, and max latency is at or below 1,000 ms.
-5. Recheck Gemini-to-Groq behavior and Ask latency on the deployed version. Start Phase 8 only after all earlier acceptance checks pass.
+- User requested no further performance tuning. Keep the latency result and limitation above explicit.
+- Live frontend and `/api/health` returned HTTP 200; health matched the exact `{"status":"ok"}` contract. Test-fan login returned HTTP 200 with role `fan`.
+- A prediction first got HTTP 409 using a stale next-over target; after a short-cursor replay, a new prediction was accepted with HTTP 201 for target innings 1, over 2.
+- A neutral chat moderation request timed out after 45.45 seconds. A blocklist test phrase was rejected with HTTP 422 in 0.41 seconds. The timed-out chat write was not retried because it may have committed despite the client timeout.
+- Ask (`What is the score?`) timed out after 75.14 seconds without an answer. AI-backed chat moderation and Ask are therefore not verified healthy; prior logs also showed Ask reaching the Vercel 300-second timeout.
+- Credentials and Bearer tokens were read from local `.env` and were not printed or shared.
+- Any future trustworthy latency work requires a single-clock measurement, explicit separation of replay and live delivery, and poll/database-query/broadcast duration logging. The present raw metric does not satisfy the 1-second acceptance requirement.
