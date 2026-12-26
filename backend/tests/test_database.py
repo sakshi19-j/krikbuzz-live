@@ -12,7 +12,7 @@ def test_postgres_urls_use_psycopg_for_supabase_pooler():
     )
 
     assert engine.url.drivername == "postgresql+psycopg"
-    assert engine.pool.size() == 1
+    assert engine.pool.size() == 2
     engine.dispose()
 
 
