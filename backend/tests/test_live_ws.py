@@ -91,7 +91,6 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
 
     monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
     monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
-    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
 
     async def scenario() -> None:
         manager = LiveMatchManager()
@@ -164,7 +163,6 @@ def test_join_replay_does_not_advance_existing_clients_past_unseen_events(
 
     monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
     monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
-    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
 
     async def scenario() -> None:
         manager = LiveMatchManager()
@@ -243,7 +241,6 @@ def test_poller_retries_database_errors_without_closing_connected_clients(
 
     monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
     monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
-    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
     monkeypatch.setattr("app.live_ws.POLL_RETRY_INITIAL_SECONDS", 0.01)
     monkeypatch.setattr("app.live_ws.POLL_RETRY_MAX_SECONDS", 0.01)
 
@@ -342,7 +339,6 @@ def test_websocket_route_replays_database_balls_and_accepts_reconnect_cursor(
 
     monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
     monkeypatch.setattr("app.routes.live_match_manager", LiveMatchManager())
-    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
     with Session(test_engine) as session, session.begin():
         session.add(
             Match(
@@ -387,7 +383,6 @@ def test_websocket_signals_when_replay_cursor_predates_retention(monkeypatch):
             replay_expired=False,
         ),
     )
-    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
 
     async def scenario() -> None:
         manager = LiveMatchManager()

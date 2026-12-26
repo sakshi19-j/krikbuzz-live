@@ -3,19 +3,29 @@ from unittest.mock import Mock
 
 import pytest
 
+from groq import APIError as GroqAPIError
+
 from app.ai import (
+    AIRateLimitError,
     AIConfigurationError,
     AIProviderUnavailable,
     AIResponseError,
     CommentaryBatch,
     QuestionClassification,
     generate_commentary_batch,
+    generate_groq_commentary_batch,
     generate_text,
 )
 from google.genai._interactions import APIError as GeminiInteractionsAPIError
 
 
 class RateLimitedGeminiError(GeminiInteractionsAPIError):
+    @property
+    def status_code(self) -> int:
+        return 429
+
+
+class RateLimitedGroqError(GroqAPIError):
     @property
     def status_code(self) -> int:
         return 429
@@ -172,3 +182,59 @@ def test_commentary_batch_reorders_valid_lines_to_delivery_sequence(monkeypatch)
         (4, "A boundary."),
         (5, "A dot ball."),
     ]
+
+
+def test_offline_commentary_uses_strict_groq_json_without_gemini(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test-key")
+    monkeypatch.setattr(
+        "app.ai._call_gemini",
+        lambda *args: pytest.fail("Offline commentary must not call Gemini."),
+    )
+    content = (
+        '{"lines":[{"seq":4,"text":"A boundary."},'
+        '{"seq":5,"text":"A dot ball."}]}'
+    )
+    create = Mock(
+        return_value=SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content=content))
+            ]
+        )
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr("app.ai._commentary_groq_client", lambda _key: client)
+
+    result = generate_groq_commentary_batch(
+        [{"seq": 4, "bat_runs": 4}, {"seq": 5, "bat_runs": 0}]
+    )
+
+    request = create.call_args.kwargs
+    assert result.lines[0].seq == 4 and result.lines[1].seq == 5
+    assert request["model"] == "openai/gpt-oss-120b"
+    assert request["response_format"]["type"] == "json_schema"
+    assert request["response_format"]["json_schema"]["strict"] is True
+
+
+def test_offline_commentary_reports_redacted_groq_limit_and_retry_time(monkeypatch):
+    api_key = "offline-test-key"
+    monkeypatch.setenv("GROQ_API_KEY", api_key)
+    limit_error = RateLimitedGroqError(
+        f"Rate limit reached for {api_key}; please retry in 17s.",
+        request=None,
+        body=None,
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=Mock(side_effect=limit_error))
+        )
+    )
+    monkeypatch.setattr("app.ai._commentary_groq_client", lambda _key: client)
+
+    with pytest.raises(AIRateLimitError) as error:
+        generate_groq_commentary_batch([{"seq": 4, "bat_runs": 4}])
+
+    assert error.value.provider == "Groq"
+    assert error.value.retry_after_seconds == 17
+    assert api_key not in error.value.provider_message

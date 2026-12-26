@@ -1,17 +1,13 @@
 import asyncio
 import logging
-import time
 from collections import defaultdict
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.ai import AIConfigurationError, AIProviderUnavailable, AIResponseError
 from app.database import DatabaseConfigurationError
 from app.live_match import (
-    COMMENTARY_BATCH_SIZE,
     MatchNotFound,
-    generate_pending_commentary,
     load_replay,
     poll_match,
 )
@@ -37,9 +33,6 @@ class LiveMatchManager:
         self._ball_cursors: dict[str, int] = {}
         self._chat_cursors: dict[str, int] = {}
         self._commentary_cursors: dict[str, int] = {}
-        self._commentary_tasks: dict[str, asyncio.Task[None]] = {}
-        self._commentary_more: dict[str, bool] = {}
-        self._commentary_retry_after: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._poll_task: asyncio.Task[None] | None = None
 
@@ -99,8 +92,6 @@ class LiveMatchManager:
                 self._commentary_cursors.setdefault(
                     match_id, replay.latest_commentary_seq
                 )
-            if replay.balls:
-                self._schedule_commentary(match_id)
             if self._poll_task is None or self._poll_task.done():
                 self._poll_task = asyncio.create_task(self._poll())
         return True
@@ -114,8 +105,6 @@ class LiveMatchManager:
                     self._ball_cursors.pop(match_id, None)
                     self._chat_cursors.pop(match_id, None)
                     self._commentary_cursors.pop(match_id, None)
-                    self._commentary_more.pop(match_id, None)
-                    self._commentary_retry_after.pop(match_id, None)
 
     async def _broadcast(self, match_id: str, message: dict[str, object]) -> None:
         clients = tuple(self._clients.get(match_id, ()))
@@ -210,15 +199,11 @@ class LiveMatchManager:
                     self._commentary_cursors[
                         match_id
                     ] = batch.latest_commentary_seq
-                    if batch.balls or self._commentary_more.get(match_id, False):
-                        self._schedule_commentary(match_id)
                     if not self._clients.get(match_id):
                         self._clients.pop(match_id, None)
                         self._ball_cursors.pop(match_id, None)
                         self._chat_cursors.pop(match_id, None)
                         self._commentary_cursors.pop(match_id, None)
-                        self._commentary_more.pop(match_id, None)
-                        self._commentary_retry_after.pop(match_id, None)
 
             if poll_failed:
                 failure_count += 1
@@ -232,65 +217,11 @@ class LiveMatchManager:
                 failure_count = 0
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
-    def _schedule_commentary(self, match_id: str) -> None:
-        if time.monotonic() < self._commentary_retry_after.get(match_id, 0):
-            return
-        task = self._commentary_tasks.get(match_id)
-        if task is None or task.done():
-            self._commentary_more[match_id] = False
-            self._commentary_tasks[match_id] = asyncio.create_task(
-                self._generate_commentary(match_id)
-            )
-
-    async def _generate_commentary(self, match_id: str) -> None:
-        generated = 0
-        retry_seconds = 0
-        try:
-            generated = await asyncio.to_thread(generate_pending_commentary, match_id)
-        except (
-            DatabaseConfigurationError,
-            SQLAlchemyError,
-        ) as exc:
-            retry_seconds = 5
-            logger.error(
-                "AI commentary persistence failed (%s).",
-                type(exc).__name__,
-            )
-        except AIConfigurationError as exc:
-            retry_seconds = 30
-            logger.warning(
-                "AI commentary is not configured (%s).",
-                type(exc).__name__,
-            )
-        except (AIProviderUnavailable, AIResponseError) as exc:
-            retry_seconds = 15
-            logger.warning(
-                "AI commentary generation failed (%s): %s",
-                type(exc).__name__,
-                str(exc),
-            )
-        except MatchNotFound:
-            logger.warning("AI commentary skipped because the match no longer exists.")
-        finally:
-            current = asyncio.current_task()
-            if self._commentary_tasks.get(match_id) is current:
-                self._commentary_tasks.pop(match_id, None)
-                if match_id in self._clients:
-                    self._commentary_more[match_id] = (
-                        generated == COMMENTARY_BATCH_SIZE and retry_seconds == 0
-                    )
-                    if retry_seconds:
-                        self._commentary_retry_after[match_id] = (
-                            time.monotonic() + retry_seconds
-                        )
-
     async def _close_match(self, match_id: str, code: int, reason: str) -> None:
         clients = tuple(self._clients.pop(match_id, ()))
         self._ball_cursors.pop(match_id, None)
         self._chat_cursors.pop(match_id, None)
         self._commentary_cursors.pop(match_id, None)
-        self._commentary_more.pop(match_id, None)
-        self._commentary_retry_after.pop(match_id, None)
         for client in clients:
             try:
                 await client.close(code=code, reason=reason)

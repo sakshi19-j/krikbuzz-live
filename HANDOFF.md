@@ -1,5 +1,14 @@
 # Krikbuzz Live handoff
 
+## Offline AI commentary fill
+
+- Verified coverage: **248/248 unique delivery slots** in the seeded demo match.
+- The one fill run used Groq `openai/gpt-oss-120b`, strict JSON, batches of at most 20 deliveries, and 30 seconds between requests. Each successful batch was saved, and cached slots are skipped on rerun. The script makes no Gemini calls and stops on HTTP 429 with a key-redacted provider limit message and retry time.
+- At latest verification, all 4,804 retained rows mapped to cached delivery slots; the 49 newest repeated-loop rows (seq 11700–11748) still had template text because they were created after the fill. All 248 canonical delivery slots are cached.
+- The live feed does not generate commentary: it reads cached text (including the most recent available matching delivery within retention) or uses the template fallback.
+- Resume command, from the repository root: `.\.venv\Scripts\python.exe scripts\fill_commentary.py`
+- `.\.venv\Scripts\python.exe -m pytest`: 53 passed; one existing Starlette/httpx deprecation warning.
+
 ## Current state
 
 - Phase 7 is still in progress; Phase 8 must remain deferred until live acceptance passes.
@@ -26,7 +35,7 @@
 
 ## Local verification
 
-- `python -m pytest -q`: 50 passed; one existing Starlette/httpx deprecation warning.
+- `python -m pytest -q`: 53 passed; one existing Starlette/httpx deprecation warning.
 - Python compilation and `git diff --check`: passed.
 - `npm run build` and `npm run lint`: passed.
 - Production verification after pushing the Gemini 429 retry override: at 22:54:42 IST, eight WebSocket clients were connected. Ask (top scorer) returned HTTP 200 in 0.59 s; normal chat was accepted with HTTP 201 in 0.99 s, and its chat event was observed on a connected WebSocket. Test-fan login returned 200. Blocklist returned 422 in an earlier connected-socket run (1.24 s).

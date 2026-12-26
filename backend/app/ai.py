@@ -1,7 +1,10 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import json
 import logging
 import os
+import re
 from threading import Lock
 import time
 from typing import Literal, TypeVar, overload
@@ -18,6 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 logger = logging.getLogger(__name__)
 
 AI_TIMEOUT_SECONDS = 2.0
+COMMENTARY_TIMEOUT_SECONDS = 60.0
+GROQ_COMMENTARY_MODEL = "openai/gpt-oss-120b"
 RATE_LIMIT_BACKOFF_SECONDS = 60.0
 MAX_RATE_LIMIT_BACKOFF_SECONDS = 300.0
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -37,6 +42,19 @@ class AIProviderUnavailable(RuntimeError):
 
 class AIResponseError(RuntimeError):
     pass
+
+
+class AIRateLimitError(RuntimeError):
+    def __init__(
+        self,
+        provider: str,
+        provider_message: str,
+        retry_after_seconds: float,
+    ) -> None:
+        self.provider = provider
+        self.provider_message = provider_message
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(provider_message)
 
 
 class ModerationResult(BaseModel):
@@ -83,6 +101,15 @@ def _groq_client(api_key: str) -> Groq:
     return Groq(api_key=api_key, timeout=AI_TIMEOUT_SECONDS, max_retries=0)
 
 
+@lru_cache(maxsize=1)
+def _commentary_groq_client(api_key: str) -> Groq:
+    return Groq(
+        api_key=api_key,
+        timeout=COMMENTARY_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
+
+
 def _provider_keys() -> list[tuple[str, str]]:
     providers = [
         ("Gemini", os.getenv("GEMINI_API_KEY", "").strip()),
@@ -113,12 +140,77 @@ def _provider_rate_limit_status(error: Exception) -> int | None:
 def _retry_after_seconds(error: Exception) -> float:
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None)
-    raw_value = headers.get("retry-after") if headers is not None else None
-    try:
-        retry_after = float(raw_value)
-    except (TypeError, ValueError):
+    if headers is not None:
+        retry_after_ms = headers.get("retry-after-ms")
+        try:
+            return min(
+                max(float(retry_after_ms) / 1000, 0.0),
+                MAX_RATE_LIMIT_BACKOFF_SECONDS,
+            )
+        except (TypeError, ValueError):
+            pass
+
+        raw_value = headers.get("retry-after")
+        try:
+            retry_after = float(raw_value)
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                retry_at = None
+            if retry_at is not None:
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                retry_after = (
+                    retry_at - datetime.now(timezone.utc)
+                ).total_seconds()
+            else:
+                retry_after = 0.0
+        if retry_after > 0:
+            return min(retry_after, MAX_RATE_LIMIT_BACKOFF_SECONDS)
+
+    message = getattr(error, "message", None)
+    if not isinstance(message, str):
+        message = str(error)
+    match = re.search(
+        r"(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)\s*"
+        r"(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m)\b",
+        message,
+        re.IGNORECASE,
+    )
+    if match is None:
         return 0.0
-    return min(max(retry_after, 0.0), MAX_RATE_LIMIT_BACKOFF_SECONDS)
+    delay = float(match.group(1))
+    unit = match.group(2).casefold()
+    if unit.startswith("m") and unit not in {"ms", "msec", "msecs", "millisecond", "milliseconds"}:
+        delay *= 60
+    elif unit in {"ms", "msec", "msecs", "millisecond", "milliseconds"}:
+        delay /= 1000
+    return min(max(delay, 0.0), MAX_RATE_LIMIT_BACKOFF_SECONDS)
+
+
+def _provider_error_message(error: Exception, api_key: str) -> str:
+    message = getattr(error, "message", None)
+    if not isinstance(message, str) or not message.strip():
+        message = str(error)
+    for secret in (
+        api_key,
+        os.getenv("GEMINI_API_KEY", "").strip(),
+        os.getenv("GROQ_API_KEY", "").strip(),
+    ):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    message = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,]+",
+        r"\1[redacted]",
+        message,
+    )
+    message = re.sub(
+        r"(?i)(api[_-]?key\s*[:=]\s*)[^\s,]+",
+        r"\1[redacted]",
+        message,
+    )
+    return " ".join(message.split())[:400]
 
 
 def _provider_cooldown_remaining(provider: str) -> float:
@@ -319,12 +411,23 @@ def generate_text(
             TimeoutError,
         ) as exc:
             provider_elapsed_ms = (time.perf_counter() - provider_started) * 1000
+            retry_hint = _retry_after_seconds(exc)
             rate_limited = _record_rate_limit(provider, exc)
             if rate_limited:
+                cooldown = _provider_cooldown_remaining(provider)
+                retry_source = (
+                    "provider hint"
+                    if retry_hint
+                    else "local cooldown; provider omitted retry time"
+                )
                 logger.warning(
-                    "%s returned HTTP 429 after %.1f ms; trying the configured fallback.",
+                    "%s returned HTTP 429 after %.1f ms; limit message: %s "
+                    "Retry in %.1f seconds (%s); trying the configured fallback.",
                     provider,
                     provider_elapsed_ms,
+                    _provider_error_message(exc, api_key) or "No limit message.",
+                    cooldown,
+                    retry_source,
                 )
             else:
                 logger.warning(
@@ -389,6 +492,77 @@ def generate_commentary_batch(
     if len(lines_by_seq) != len(actual) or set(lines_by_seq) != set(expected):
         raise AIResponseError(
             "Commentary output sequence mismatch "
+            f"(expected {expected}, received {actual})."
+        )
+    return CommentaryBatch(lines=[lines_by_seq[seq] for seq in expected])
+
+
+def generate_groq_commentary_batch(
+    deliveries: list[dict[str, int | str | bool]],
+) -> CommentaryBatch:
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise AIConfigurationError(
+            "Configure GROQ_API_KEY to generate offline AI commentary."
+        )
+
+    prompt = json.dumps({"deliveries": deliveries}, ensure_ascii=True)
+    try:
+        response = _commentary_groq_client(api_key).chat.completions.create(
+            model=GROQ_COMMENTARY_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Write one short, energetic cricket commentary line for each "
+                        "supplied delivery. Use only facts in the delivery data. Do not "
+                        "invent score totals, players, teams, or match context. Return "
+                        "the exact input sequence numbers."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "krikbuzz_commentary",
+                    "strict": True,
+                    "schema": _groq_schema(CommentaryBatch.model_json_schema()),
+                },
+            },
+        )
+    except GroqAPIError as exc:
+        message = _provider_error_message(exc, api_key)
+        if _provider_rate_limit_status(exc) == 429:
+            raise AIRateLimitError(
+                "Groq",
+                message,
+                _retry_after_seconds(exc),
+            ) from exc
+        raise AIProviderUnavailable(
+            f"Groq commentary request failed ({type(exc).__name__})."
+        ) from exc
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise AIProviderUnavailable(
+            f"Groq commentary request failed ({type(exc).__name__})."
+        ) from exc
+
+    output = response.choices[0].message.content
+    if not isinstance(output, str) or not output.strip():
+        raise AIResponseError("Groq returned no commentary JSON.")
+    try:
+        result = CommentaryBatch.model_validate_json(output)
+    except ValidationError as exc:
+        raise AIResponseError(
+            "Groq commentary did not match the strict JSON schema."
+        ) from exc
+
+    expected = [int(delivery["seq"]) for delivery in deliveries]
+    actual = [line.seq for line in result.lines]
+    lines_by_seq = {line.seq: line for line in result.lines}
+    if len(lines_by_seq) != len(actual) or set(lines_by_seq) != set(expected):
+        raise AIResponseError(
+            "Groq commentary sequence mismatch "
             f"(expected {expected}, received {actual})."
         )
     return CommentaryBatch(lines=[lines_by_seq[seq] for seq in expected])

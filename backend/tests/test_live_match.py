@@ -3,18 +3,15 @@ from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
-from app.ai import CommentaryBatch, CommentaryLine
 from app.live_match import (
     BALL_INTERVAL_SECONDS,
     DELIVERIES_PER_LOOP,
     DEMO_LOOP,
     MAX_BACKFILL_PER_ADVANCE,
     RETAINED_LOOPS,
-    _reserve_commentary_batch,
     advance_if_due,
     advance_locked,
     due_sequence,
-    generate_pending_commentary,
 )
 from app.models import Ball, Match
 from app.models import Prediction, User
@@ -78,6 +75,69 @@ def test_advance_caps_backfill_and_repeated_calls_do_not_duplicate(test_engine):
         sequences = session.query(Ball.seq).order_by(Ball.seq).all()
 
     assert [row.seq for row in sequences] == list(range(1, 2 * MAX_BACKFILL_PER_ADVANCE + 2))
+
+
+def test_advance_reuses_cached_ai_commentary_for_the_same_delivery_each_loop(
+    test_engine,
+):
+    started_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    target_seq = 2 * DELIVERIES_PER_LOOP + 1
+    with Session(test_engine, expire_on_commit=False) as session, session.begin():
+        match = _match(
+            started_at,
+            last_seq=2 * DELIVERIES_PER_LOOP,
+            current_loop=1,
+        )
+        session.add(match)
+        session.add(
+            Ball(
+                match_id="demo",
+                seq=1,
+                loop_no=0,
+                innings=DEMO_LOOP[0].innings,
+                over=DEMO_LOOP[0].over,
+                legal_ball_number=DEMO_LOOP[0].legal_ball_number,
+                batter=DEMO_LOOP[0].batter,
+                bowler=DEMO_LOOP[0].bowler,
+                bat_runs=DEMO_LOOP[0].bat_runs,
+                extra_runs=DEMO_LOOP[0].extra_runs,
+                extra_type=DEMO_LOOP[0].extra_type,
+                runs_completed=DEMO_LOOP[0].runs_completed,
+                wicket=DEMO_LOOP[0].wicket,
+                template_commentary="One run.",
+                ai_commentary="Cached line.",
+            )
+        )
+        session.add(
+            Ball(
+                match_id="demo",
+                seq=DELIVERIES_PER_LOOP + 1,
+                loop_no=1,
+                innings=DEMO_LOOP[0].innings,
+                over=DEMO_LOOP[0].over,
+                legal_ball_number=DEMO_LOOP[0].legal_ball_number,
+                batter=DEMO_LOOP[0].batter,
+                bowler=DEMO_LOOP[0].bowler,
+                bat_runs=DEMO_LOOP[0].bat_runs,
+                extra_runs=DEMO_LOOP[0].extra_runs,
+                extra_type=DEMO_LOOP[0].extra_type,
+                runs_completed=DEMO_LOOP[0].runs_completed,
+                wicket=DEMO_LOOP[0].wicket,
+                template_commentary="One run.",
+            )
+        )
+        session.flush()
+
+        new_balls = advance_locked(
+            session,
+            match,
+            started_at + timedelta(seconds=BALL_INTERVAL_SECONDS * target_seq),
+        )
+
+        assert len(new_balls) == 1
+        assert new_balls[0].seq == target_seq
+        assert new_balls[0].template_commentary
+        assert new_balls[0].ai_commentary == "Cached line."
 
 
 def test_advance_if_due_does_not_lock_match_before_next_delivery(test_engine, monkeypatch):
@@ -204,88 +264,6 @@ def test_advance_retains_only_the_configured_number_of_loops(test_engine):
         rows = session.query(Ball.loop_no).order_by(Ball.loop_no).all()
 
     assert [row.loop_no for row in rows] == [RETAINED_LOOPS - 1, RETAINED_LOOPS]
-
-
-def test_ai_commentary_is_batched_cached_and_not_regenerated(test_engine, monkeypatch):
-    monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
-    calls: list[list[dict[str, int | str | bool]]] = []
-
-    def fake_generate(deliveries: list[dict[str, int | str | bool]]) -> CommentaryBatch:
-        calls.append(deliveries)
-        return CommentaryBatch(
-            lines=[
-                CommentaryLine(seq=int(delivery["seq"]), text="AI line.")
-                for delivery in deliveries
-            ]
-        )
-
-    monkeypatch.setattr("app.ai.generate_commentary_batch", fake_generate)
-    with Session(test_engine) as session, session.begin():
-        session.add(_match(datetime.now(timezone.utc), last_seq=2))
-        session.add_all(
-            [
-                Ball(
-                    match_id="demo",
-                    seq=seq,
-                    loop_no=0,
-                    innings=1,
-                    over=1,
-                    legal_ball_number=seq,
-                    batter="A",
-                    bowler="B",
-                    bat_runs=1,
-                    extra_runs=0,
-                    extra_type="none",
-                    runs_completed=1,
-                    wicket=False,
-                    template_commentary="One run.",
-                )
-                for seq in (1, 2)
-            ]
-        )
-
-    assert generate_pending_commentary("demo") == 2
-    assert generate_pending_commentary("demo") == 0
-    with Session(test_engine) as session:
-        saved = session.query(Ball).order_by(Ball.seq).all()
-        match = session.get(Match, "demo")
-
-    assert len(calls) == 1
-    assert [ball.ai_commentary for ball in saved] == ["AI line.", "AI line."]
-    assert [ball.ai_commentary_seq for ball in saved] == [1, 2]
-    assert match is not None and match.last_commentary_seq == 2
-
-
-def test_commentary_reservation_does_not_lock_match_row(test_engine, monkeypatch):
-    monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
-    with Session(test_engine) as session, session.begin():
-        session.add(_match(datetime.now(timezone.utc), last_seq=1))
-        session.add(
-            Ball(
-                match_id="demo",
-                seq=1,
-                loop_no=0,
-                innings=1,
-                over=1,
-                legal_ball_number=1,
-                batter="A",
-                bowler="B",
-                bat_runs=1,
-                extra_runs=0,
-                extra_type="none",
-                runs_completed=1,
-                wicket=False,
-            )
-        )
-
-    def unexpected_match_lock(*args, **kwargs):
-        raise AssertionError("Commentary reservation must not lock the match row.")
-
-    monkeypatch.setattr("app.live_match._match_for_update", unexpected_match_lock)
-    claim_token, deliveries = _reserve_commentary_batch("demo")
-
-    assert claim_token
-    assert [delivery["seq"] for delivery in deliveries] == [1]
 
 
 def test_completed_over_scores_predictions_exactly_once(test_engine):
