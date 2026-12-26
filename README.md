@@ -79,9 +79,10 @@ It snapshots the current ball sequence, connects 50 clients, checks subsequent d
 
 - Implemented locally: authentication and roles, match scoring/feed, replay and automatic reconnect, predictions/leaderboard, chat, Ask, and AI commentary/moderation.
 - API tests, local browser checks, migrations, and frontend build/lint have passed. See [`PROGRESS.md`](./PROGRESS.md) for phase-by-phase evidence and known issues.
-- **Gemini direct availability is unverified:** a real SDK 2.x request timed out, including a diagnostic attempt with a 25-second timeout. The Gemini-first path did fall back successfully to Groq in a real question-classification smoke test.
+- **Gemini direct availability is unverified:** production returned Gemini HTTP 429 during commentary generation. A local real-provider commentary request then fell back to Groq and returned valid sequence-tagged lines.
 - **Deployment and live WebSockets:** The live 50-client run had continuous delivery and successful reconnect replay; its script reported max latency below one second. Treat that threshold result as clock-dependent, not independently validated.
 - **Live feature smoke checks:** with eight WebSocket clients connected, Ask returned an answer in 0.59 seconds; normal chat was accepted in 0.99 seconds and its event was observed on a connected socket; the abuse blocklist returned HTTP 422.
+- **AI commentary production check (2026-12-26):** after deployment, a connected live WebSocket received AI commentary for ball seq 6153; the REST replay confirmed that line was persisted alongside its template fallback. The latest 80 balls checked before generation all had template commentary; AI commentary remains asynchronous and is generated/cached in batches when a provider returns a valid response. Valid out-of-order response lines are now normalized by seq; missing or duplicate seq values still fail safely to the template.
 - PWA offline scorecard and voice Ask are intentionally deferred until all earlier delivery checks pass.
 
 ## AI usage log
@@ -93,6 +94,6 @@ It snapshots the current ball sequence, connects 50 clients, checks subsequent d
 
 ## Deployment
 
-The repository contains a single-project Vercel Services configuration in [`vercel.json`](./vercel.json), routing `/api/*` and `/ws` to FastAPI and other paths to Vite. The function region is `dub1`, and Python functions have `maxDuration: 300`; the app rotates WebSockets before that limit. Configure environment variables in the Vercel project settings without sharing their values in chat. Live 50-client acceptance is still pending.
+The repository contains a single-project Vercel Services configuration in [`vercel.json`](./vercel.json), routing `/api/*` and `/ws` to FastAPI and other paths to Vite. The function region is `dub1`, and Python functions have `maxDuration: 300`; the app rotates WebSockets before that limit. Configure environment variables in the Vercel project settings without sharing their values in chat. The latest production 50-client test reported `"passed": true` with max measured latency below 1 second; see the clock-alignment caveat above.
 
 See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the data flow, schema, trade-offs, and scaling limits.
