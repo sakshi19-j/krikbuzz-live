@@ -1,0 +1,14 @@
+{
+  "name": "krikbuzz-live",
+  "private": true,
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace krikbuzz-web",
+    "dev:api": "uvicorn app.main:app --app-dir backend --reload --port 8000",
+    "test:api": "pytest",
+    "build": "npm run build --workspace krikbuzz-web",
+    "lint": "npm run lint --workspace krikbuzz-web"
+  }
+}

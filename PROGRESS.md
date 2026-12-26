@@ -3,7 +3,7 @@
 ## Checklist
 
 - [x] Phase 0 - Check workspace and tool versions; define the implementation and delivery plan.
-- [ ] Phase 1 — Create the project skeleton, configuration, and local development workflow.
+- [x] Phase 1 - Create the project skeleton, configuration, and local development workflow.
 - [ ] Phase 2 — Implement FastAPI, database schema, authentication, match scoring, and contract endpoints.
 - [ ] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
 - [ ] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
@@ -17,13 +17,22 @@
 - Git available: `git 2.49.0.windows.1`.
 - Python available: `Python 3.13.2` (meets the 3.12+ requirement).
 - Node available: `Node v22.14.0`; npm `10.9.2`.
-- Workspace `E:\krikbuzz-live` was empty and is not currently a Git repository; no remote is configured.
+- Workspace `E:\krikbuzz-live` was empty and was not initially a Git repository. The user supplied the GitHub repository URL after phase 0; the remote was configured and the phase 0 commits were pushed.
 - No software was installed.
-- Phase 0 was committed locally as `f3b5152`; pushing is blocked until a GitHub remote is supplied.
-- Next: choose a project layout, then implement and test one phase at a time. Pause for GitHub, Vercel, Supabase, and AI-provider credentials when those integrations are ready; credentials must be entered locally or in provider dashboards, not in chat.
-- Before implementing provider integrations, check current official documentation for Vercel Python, Vercel WebSockets, Gemini, and Groq.
+- Phase 0 was committed locally as `f3b5152` and `ed293e0`; both commits were later pushed to the supplied remote.
+- The project layout was selected and checked against current platform documentation in phase 1. Pause for Vercel, Supabase, and AI-provider credentials when those integrations are ready; credentials must be entered locally or in provider dashboards, not in chat.
+
+## Phase 1 - Skeleton and local workflow
+
+- Added a React + TypeScript + Vite workspace and a FastAPI ASGI backend. `GET /api/health` returns exactly `{"status":"ok"}`.
+- Added root scripts for the frontend, API server, API tests, build, and lint. Vite proxies `/api` and `/ws` to the local FastAPI server.
+- Added a single-project Vercel Services configuration routing `/api/*` and `/ws` to FastAPI and other paths to Vite; Python function `maxDuration` is set to 300 seconds. Services are currently documented as beta on all plans.
+- Added `.env.example` containing only empty placeholders; no credentials were added.
+- Checked current official documentation before choosing the deployment layout: [Vercel Python runtime](https://vercel.com/docs/functions/runtimes/python), [FastAPI on Vercel](https://vercel.com/docs/frameworks/backend/fastapi), [Vercel Services](https://vercel.com/docs/services), [Vercel WebSockets](https://vercel.com/docs/functions/websockets), [function duration limits](https://vercel.com/docs/functions/configuring-functions/duration), [Gemini API](https://ai.google.dev/gemini-api/docs), and [Groq API](https://console.groq.com/docs/overview).
+- Local verification: `npm run build` and `npm run lint` passed; `npm run test:api` passed (1 test). FastAPI and Vite ran locally; direct and proxied health checks returned the exact contract response; the browser rendered the page and showed the API as ready. Pytest reports one upstream Starlette/httpx deprecation warning.
+- Vercel `vercel.json` parses as JSON. No Vercel deployment or live WebSocket verification has been attempted yet; those remain for the deployment phase.
 
 ## Delivery notes
 
-- Commit and push completed phases when a Git remote is configured. Do not claim deployment, live WebSocket, provider, or load-test success until actually verified.
+- Commit and push completed phases. Do not claim deployment, live WebSocket, provider, or load-test success until actually verified.
 - Keep this checklist current with implementation, test results, and any external blockers.
