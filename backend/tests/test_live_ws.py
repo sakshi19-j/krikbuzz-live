@@ -196,6 +196,7 @@ def test_websocket_signals_when_replay_cursor_predates_retention(monkeypatch):
                 "total_runs": 101,
                 "template_commentary": None,
                 "ai_commentary": None,
+                "created_at": None,
             },
         ]
         task = manager._poll_task

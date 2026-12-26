@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -75,6 +76,7 @@ class BallResponse(BaseModel):
     total_runs: int
     template_commentary: str | None = None
     ai_commentary: str | None = None
+    created_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

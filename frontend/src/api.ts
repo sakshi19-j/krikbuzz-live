@@ -35,6 +35,7 @@ export interface Ball {
   total_runs: number
   template_commentary: string | null
   ai_commentary: string | null
+  created_at: string | null
 }
 
 export interface ChatMessage {
@@ -144,7 +145,8 @@ export function parseLiveEvent(value: unknown): LiveEvent | null {
     isInteger(value.total_runs) &&
     (value.template_commentary === null ||
       typeof value.template_commentary === 'string') &&
-    (value.ai_commentary === null || typeof value.ai_commentary === 'string')
+    (value.ai_commentary === null || typeof value.ai_commentary === 'string') &&
+    (value.created_at === null || typeof value.created_at === 'string')
   ) {
     return {
       type: 'ball',
@@ -163,6 +165,7 @@ export function parseLiveEvent(value: unknown): LiveEvent | null {
       total_runs: value.total_runs,
       template_commentary: value.template_commentary,
       ai_commentary: value.ai_commentary,
+      created_at: value.created_at,
     }
   }
 

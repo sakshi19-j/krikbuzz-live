@@ -8,7 +8,7 @@
 - [x] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
 - [x] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
 - [x] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
-- [ ] Phase 6 — Add focused unit/contract tests, load test, README, and architecture documentation.
+- [x] Phase 6 — Add focused unit/contract tests, local 50-client load test, README, and architecture documentation.
 - [ ] Phase 7 — Validate integrations and deploy to Vercel; verify live WebSockets and report real load-test results.
 - [ ] Phase 8 — Only after earlier checks pass, add and verify the PWA offline scorecard and voice Ask.
 
@@ -70,6 +70,15 @@
 - Verification: `npm run build` and `npm run lint` passed. Browser checks against the local Supabase-backed app showed a changing live score and feed; 390px mobile and 1365px desktop had no horizontal overflow. Mocked browser flows verified login, chat, Ask, and prediction UI without writing test accounts or messages to Supabase. Mocked health failure and empty-match responses showed their expected UI states.
 - Restarting the local API caused the client to reconnect using its last ball cursor (`since=2062`); the feed resumed with ordered increasing sequences and the live status returned to connected.
 - During the initial catch-up of an older seeded match, local API requests intermittently hit the configured two-connection SQLAlchemy pool timeout and returned HTTP 500. After clock catch-up completed, requests returned 200 and the feed recovered. Investigate this under load testing before live deployment.
+
+## Phase 6 - Tests, load test, and documentation
+
+- Added database insertion timestamps to ball REST/WebSocket events and typed client parsing. The timestamp lets the load test measure insertion-to-client delivery rather than a proxy such as client-to-client spread.
+- Added `scripts/loadtest.py`: 50 WebSocket clients by default, per-client sequence-gap/duplicate checks, measured latency against each ball's database timestamp, and reconnect replay from the last observed sequence. It exits nonzero on threshold, continuity, missing delivery, or replay failure. Its optional dependency is listed in `scripts/requirements-loadtest.txt`.
+- Final local isolated SQLite smoke run: 50 clients for 15 seconds, 6 new balls (seq 53–58), maximum insertion-to-client latency 987.81 ms, p95 986.83 ms, zero missing deliveries, and reconnect replay passed at the default 1-second threshold. This does **not** validate Supabase/Postgres locking, Vercel fan-out, or production capacity; SQLite timestamp precision is lower.
+- A separate attempt against the configured Supabase-backed local API returned HTTP 500 because the pooler hostname could not resolve and the small SQLAlchemy pool timed out. The Vercel live-link test remains outstanding for phase 7; no live result is claimed.
+- Added setup, test/load-test instructions, deployment/AI status, and AI usage log to `README.md`; documented the event flow, data model, retention, trade-offs, and 100,000-fan limitations in `ARCHITECTURE.md`.
+- Verification: `python -m pytest` passed (39 tests); backend and load-test compilation passed; `npm run build` and `npm run lint` passed; Pylance reported no errors in the modified Python schema/load-test or TypeScript API client.
 
 ## Delivery notes
 
