@@ -1,5 +1,7 @@
 import asyncio
+import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Literal
@@ -50,6 +52,7 @@ from app.schemas import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 WS_MAX_LIFETIME_SECONDS = 270
 AskIntent = Literal[
     "score",
@@ -488,6 +491,7 @@ def ask_match(
 
 
 def _recent_chat_count(session: Session, user_id: str) -> int:
+    query_started = time.perf_counter()
     database_now = session.scalar(select(func.now()))
     cutoff = database_now - timedelta(seconds=10)
     count = session.scalar(
@@ -495,6 +499,10 @@ def _recent_chat_count(session: Session, user_id: str) -> int:
             ChatMessage.user_id == user_id,
             ChatMessage.created_at > cutoff,
         )
+    )
+    logger.info(
+        "Chat rate-limit queries completed in %.1f ms.",
+        (time.perf_counter() - query_started) * 1000,
     )
     return int(count or 0)
 
@@ -517,21 +525,52 @@ def post_chat(
         )
     user_id = user.id
     session.rollback()
-    if not moderate_message(payload.text):
+    moderation_started = time.perf_counter()
+    try:
+        moderation_allowed = moderate_message(payload.text)
+    finally:
+        logger.info(
+            "Chat moderation completed in %.1f ms.",
+            (time.perf_counter() - moderation_started) * 1000,
+        )
+    if not moderation_allowed:
         raise HTTPException(
             status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             detail="Message was rejected by moderation.",
         )
 
+    checkout_started = time.perf_counter()
+    try:
+        session.connection()
+    finally:
+        logger.info(
+            "Chat DB checkout after moderation ended after %.1f ms.",
+            (time.perf_counter() - checkout_started) * 1000,
+        )
+    match_query_started = time.perf_counter()
     match = session.scalar(
         select(Match).where(Match.id == match_id).with_for_update()
     )
+    logger.info(
+        "Chat match lock/query completed in %.1f ms.",
+        (time.perf_counter() - match_query_started) * 1000,
+    )
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    advance_started = time.perf_counter()
     advance_locked(session, match)
+    logger.info(
+        "Chat match advancement completed in %.1f ms.",
+        (time.perf_counter() - advance_started) * 1000,
+    )
 
+    user_query_started = time.perf_counter()
     locked_user = session.scalar(
         select(User).where(User.id == user_id).with_for_update()
+    )
+    logger.info(
+        "Chat user lock/query completed in %.1f ms.",
+        (time.perf_counter() - user_query_started) * 1000,
     )
     if locked_user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User no longer exists.")
@@ -552,8 +591,12 @@ def post_chat(
         text=payload.text,
     )
     session.add(message)
+    commit_started = time.perf_counter()
     session.commit()
-    session.refresh(message)
+    logger.info(
+        "Chat database commit completed in %.1f ms.",
+        (time.perf_counter() - commit_started) * 1000,
+    )
     return ChatResponse(
         seq=message.seq,
         user_id=locked_user.id,

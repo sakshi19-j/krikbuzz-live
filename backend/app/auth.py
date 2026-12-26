@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import logging
 import os
+import time
 
 import jwt
 from argon2 import PasswordHasher
@@ -11,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import get_session
 from app.models import User
 
+logger = logging.getLogger(__name__)
 ALGORITHM = "HS256"
 TOKEN_LIFETIME = timedelta(hours=12)
 password_hasher = PasswordHasher()
@@ -70,7 +73,22 @@ def get_current_user(
         )
 
     user_id = decode_access_token(credentials.credentials)
-    user = session.get(User, user_id) if user_id else None
+    user = None
+    if user_id:
+        checkout_started = time.perf_counter()
+        try:
+            session.connection()
+        finally:
+            logger.info(
+                "Authenticated DB checkout ended after %.1f ms.",
+                (time.perf_counter() - checkout_started) * 1000,
+            )
+        query_started = time.perf_counter()
+        user = session.get(User, user_id)
+        logger.info(
+            "Authenticated user query completed in %.1f ms.",
+            (time.perf_counter() - query_started) * 1000,
+        )
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

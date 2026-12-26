@@ -4,9 +4,11 @@
 
 - Phase 7 is still in progress; Phase 8 must remain deferred until live acceptance passes.
 - Focused chat/Ask fix is being prepared for production verification. Gemini and Groq requests are bounded to 2 seconds each, Gemini SDK retries are disabled, and Ask now uses local keyword matching plus database reads rather than an LLM.
-- Session/lock trace: chat auth first reads the user, then the route rolls back before match/rate-limit checks and rolls back again before moderation; therefore no connection or transaction remains checked out during the LLM call. Poll/replay/commentary DB work uses context-managed sessions, each ending before socket idle/broadcast or an LLM request. Chat acquires its match/user locks only after moderation returns. A focused test now asserts no connection is checked out when moderation begins.
+- Session/lock trace: chat authentication's user lookup is followed by `session.rollback()` before moderation. The former pre-moderation match-existence and rate-count queries were redundant because the route checks the rate under match/user locks before insertion; they have been removed. Poll/replay/commentary DB work uses context-managed sessions, each ending before socket idle/broadcast or an LLM request. Chat acquires its match/user locks only after moderation returns. A focused test asserts no DB connection is checked out when moderation begins.
 - AI provider exhaustion remains fail-closed (HTTP 503) rather than accepting chat without moderation; the configured blocklist still rejects with HTTP 422 before provider calls.
 - First production check after commit `4205672`, with eight WebSocket clients connected: score, run-rate, and top-scorer Ask requests each returned answers in 2.07–3.69 seconds. Normal chat exceeded the 5-second client deadline; blocklist still returned 422 in 2.44 seconds. Inspection found redundant match-existence and pre-moderation rate-count queries; the authoritative rate check already runs under the match/user locks before insertion. Those redundant queries are removed in the follow-up now under test.
+- After commit `94ab642` was reported Production/Ready, eight-WebSocket recheck returned the three Ask answers in 0.57–1.62 seconds and blocklist HTTP 422 in 1.24 seconds, but normal chat again exceeded 5 seconds. Sanitized Vercel logs showed Gemini HTTP 429 twice and a function timeout at 300 seconds, but no matching `/api/matches/demo/chat` request in the searched 30-minute window; they do not identify which request produced those provider/timeout lines.
+- Added request-scoped timing logs for authenticated DB checkout and user lookup, each chat match/user lock query, advancement, rate-limit queries, commit, chat moderation total, and each Gemini/Groq attempt. These logs avoid request text, tokens, and IDs. Deployment and one final production run are pending.
 - The user confirms Vercel Production is commit `89c74b2`/Ready. The public health endpoint returned HTTP 200.
 - The latest 50-client run observed balls 6460–6473, zero missing deliveries, no sequence errors, and successful reconnect replay. The script reported max/p95 database-`created_at`-to-client latency of 13,475.60/9,361.08 ms. These are not reliable latency acceptance values because they subtract timestamps from different machines whose clocks were not established as aligned. Replay correctness was checked separately; replay latency was not measured.
 - The user says Vercel dashboard times are IST (UTC+5:30) and the supplied logs belong to `89c74b2`. The supplied `list_matches` traceback still reports `QueuePool limit of size 1 overflow 0` even though this commit configures pool size 2. Record this as an unexplained runtime discrepancy; do not tune further.
@@ -27,7 +29,7 @@
 - `python -m pytest -q`: 49 passed; one existing Starlette/httpx deprecation warning.
 - Python compilation and `git diff --check`: passed.
 - `npm run build` and `npm run lint`: passed.
-- Full local suite before the follow-up passed (50 tests); follow-up tests and production recheck are pending.
+- Full local suite passed (50 tests); one WebSocket lifetime test flaked once and passed on immediate rerun. Timing-log follow-up tests and production recheck are pending.
 
 ## Current verification requested
 

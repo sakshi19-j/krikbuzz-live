@@ -281,15 +281,28 @@ def generate_text(
             continue
 
         try:
+            provider_started = time.perf_counter()
             if provider == "Gemini":
                 output = _call_gemini(api_key, system_instruction, prompt, schema)
             else:
                 output = _call_groq(api_key, system_instruction, prompt, schema)
             _clear_provider_cooldown(provider)
+            provider_elapsed_ms = (time.perf_counter() - provider_started) * 1000
             if response_model is None:
+                logger.info(
+                    "%s AI request completed in %.1f ms.",
+                    provider,
+                    provider_elapsed_ms,
+                )
                 return output
             try:
-                return response_model.model_validate_json(output)
+                result = response_model.model_validate_json(output)
+                logger.info(
+                    "%s AI request completed in %.1f ms.",
+                    provider,
+                    provider_elapsed_ms,
+                )
+                return result
             except ValidationError as exc:
                 raise AIResponseError(
                     "Provider output did not match the required schema."
@@ -302,17 +315,20 @@ def generate_text(
             httpx.HTTPError,
             TimeoutError,
         ) as exc:
+            provider_elapsed_ms = (time.perf_counter() - provider_started) * 1000
             rate_limited = _record_rate_limit(provider, exc)
             if rate_limited:
                 logger.warning(
-                    "%s returned HTTP 429; backing off and trying the configured fallback.",
+                    "%s returned HTTP 429 after %.1f ms; trying the configured fallback.",
                     provider,
+                    provider_elapsed_ms,
                 )
             else:
                 logger.warning(
-                    "%s request failed (%s); trying the configured fallback if available.",
+                    "%s request failed (%s) after %.1f ms; trying the configured fallback if available.",
                     provider,
                     type(exc).__name__,
+                    provider_elapsed_ms,
                 )
 
     raise AIProviderUnavailable(
