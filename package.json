@@ -8,6 +8,7 @@
     "dev": "npm run dev --workspace krikbuzz-web",
     "dev:api": "uvicorn app.main:app --app-dir backend --reload --port 8000",
     "test:api": "pytest",
+    "db:migrate": "alembic -c backend/alembic.ini upgrade head",
     "build": "npm run build --workspace krikbuzz-web",
     "lint": "npm run lint --workspace krikbuzz-web"
   }
