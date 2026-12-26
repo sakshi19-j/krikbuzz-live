@@ -8,6 +8,7 @@ from typing import Literal, TypeVar, overload
 
 import httpx
 from google import genai
+from google.genai import types
 from google.genai._interactions import APIError as GeminiInteractionsAPIError
 from google.genai.errors import APIError as GeminiAPIError
 from groq import APIError as GroqAPIError
@@ -16,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 
-AI_TIMEOUT_SECONDS = 5.0
+AI_TIMEOUT_SECONDS = 2.0
 RATE_LIMIT_BACKOFF_SECONDS = 60.0
 MAX_RATE_LIMIT_BACKOFF_SECONDS = 300.0
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -65,7 +66,13 @@ class CommentaryBatch(BaseModel):
 
 @lru_cache(maxsize=1)
 def _gemini_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key)
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=int(AI_TIMEOUT_SECONDS * 1000),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 @lru_cache(maxsize=1)

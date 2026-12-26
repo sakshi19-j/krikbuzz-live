@@ -1,6 +1,8 @@
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -15,10 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.ai import (
-    classify_match_question,
-    moderate_message,
-)
+from app.ai import moderate_message
 from app.auth import (
     AuthConfigurationError,
     create_access_token,
@@ -52,6 +51,15 @@ from app.schemas import (
 
 router = APIRouter()
 WS_MAX_LIFETIME_SECONDS = 270
+AskIntent = Literal[
+    "score",
+    "run_rate",
+    "top_scorer",
+    "current_over",
+    "last_ball",
+    "leaderboard",
+    "unsupported",
+]
 
 
 @router.post(
@@ -333,27 +341,77 @@ def _leaderboard_response(session: Session, match_id: str) -> LeaderboardRespons
     return LeaderboardResponse(entries=entries)
 
 
+def _match_question_intent(question: str) -> AskIntent:
+    normalized = re.sub(r"[^a-z0-9]+", " ", question.casefold()).strip()
+    phrases = f" {normalized} "
+    if any(
+        phrase in phrases
+        for phrase in (
+            " top scorer ",
+            " top run scorer ",
+            " highest scorer ",
+            " leading scorer ",
+            " most runs ",
+            " scored the most ",
+            " top batter ",
+            " top batsman ",
+        )
+    ):
+        return "top_scorer"
+    if any(
+        phrase in phrases
+        for phrase in (" run rate ", " runrate ", " scoring rate ")
+    ):
+        return "run_rate"
+    if any(
+        phrase in phrases
+        for phrase in (" leaderboard ", " leader board ", " points ", " rankings ")
+    ):
+        return "leaderboard"
+    if any(
+        phrase in phrases
+        for phrase in (" current over ", " which over ", " over are we ")
+    ):
+        return "current_over"
+    if any(
+        phrase in phrases
+        for phrase in (" last ball ", " last delivery ", " previous ball ")
+    ):
+        return "last_ball"
+    if any(
+        keyword in phrases
+        for keyword in (" score ", " runs ", " wickets ", " how many ")
+    ):
+        return "score"
+    return "unsupported"
+
+
 @router.post("/api/matches/{match_id}/ask", response_model=AskResponse)
 def ask_match(
     match_id: str,
     payload: AskRequest,
     session: Session = Depends(get_session),
 ) -> AskResponse:
-    if session.get(Match, match_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    session.rollback()
-
-    intent = classify_match_question(payload.question)
-    if intent == "unsupported":
-        return AskResponse(
-            answer="I can answer questions about the score, current over, last ball, or leaderboard."
-        )
-
-    match = session.scalar(select(Match).where(Match.id == match_id))
+    match = session.get(Match, match_id)
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
-    advance_if_due(session, match)
-    session.commit()
+    intent = _match_question_intent(payload.question)
+    if intent == "unsupported":
+        return AskResponse(
+            answer=(
+                "I can answer questions about the score, run rate, top scorer, "
+                "current over, last ball, or leaderboard."
+            )
+        )
+
+    if intent == "leaderboard":
+        entries = _leaderboard_response(session, match_id).entries
+        if not entries:
+            return AskResponse(answer="There are no completed predictions yet.")
+        summary = "; ".join(
+            f"{entry.name}: {entry.points} points" for entry in entries[:5]
+        )
+        return AskResponse(answer=f"Leaderboard: {summary}.")
 
     latest_ball = session.scalar(
         select(Ball)
@@ -405,6 +463,21 @@ def ask_match(
     )
     overs = f"{legal_balls // 6}.{legal_balls % 6}"
     run_rate = runs * 6 / legal_balls if legal_balls else 0.0
+    if intent == "run_rate":
+        return AskResponse(answer=f"The run rate is {run_rate:.2f}.")
+    if intent == "top_scorer":
+        runs_by_batter: dict[str, int] = {}
+        for ball in deliveries:
+            runs_by_batter[ball.batter] = (
+                runs_by_batter.get(ball.batter, 0) + ball.bat_runs
+            )
+        batter, batter_runs = min(
+            runs_by_batter.items(),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return AskResponse(
+            answer=f"Top scorer is {batter} with {batter_runs} runs."
+        )
     batting_team = match.home_team if latest_ball.innings == 1 else match.away_team
     return AskResponse(
         answer=(

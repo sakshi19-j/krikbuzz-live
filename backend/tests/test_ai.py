@@ -55,7 +55,25 @@ def test_gemini_uses_interactions_structured_output(monkeypatch):
     assert request["input"] == "user prompt"
     assert request["system_instruction"] == "system prompt"
     assert request["store"] is False
+    assert request["timeout"] == 2.0
     assert request["response_format"]["schema"] == QuestionClassification.model_json_schema()
+
+
+def test_gemini_client_disables_retries_and_uses_bounded_timeout(monkeypatch):
+    client = Mock()
+    create_client = Mock(return_value=client)
+    monkeypatch.setattr("app.ai.genai.Client", create_client)
+    from app.ai import _gemini_client
+
+    _gemini_client.cache_clear()
+    try:
+        assert _gemini_client("test-gemini-key") is client
+    finally:
+        _gemini_client.cache_clear()
+
+    options = create_client.call_args.kwargs["http_options"]
+    assert options.timeout == 2000
+    assert options.retry_options.attempts == 1
 
 
 def test_gemini_interactions_api_error_falls_back_to_groq(monkeypatch):

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+import pytest
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from app.ai import moderate_message
@@ -72,7 +73,27 @@ def test_prediction_is_for_the_upcoming_over_and_locks_at_its_first_ball(
 def test_chat_blocklist_and_database_rate_limit(api_client, test_engine, monkeypatch):
     _add_demo(test_engine, datetime.now(timezone.utc))
     headers = {"Authorization": f"Bearer {_signup(api_client)}"}
-    monkeypatch.setattr("app.routes.moderate_message", lambda text: True)
+    checked_out_connections = 0
+
+    def on_checkout(*_args):
+        nonlocal checked_out_connections
+        checked_out_connections += 1
+
+    def on_checkin(*_args):
+        nonlocal checked_out_connections
+        checked_out_connections -= 1
+
+    event.listen(test_engine, "checkout", on_checkout)
+    event.listen(test_engine, "checkin", on_checkin)
+
+    def moderate_without_holding_connection(_text):
+        assert checked_out_connections == 0
+        return True
+
+    monkeypatch.setattr(
+        "app.routes.moderate_message",
+        moderate_without_holding_connection,
+    )
 
     blocked = api_client.post(
         "/api/matches/demo/chat",
@@ -192,7 +213,7 @@ def test_leaderboard_orders_scored_predictions_and_omits_pending_users(
     ] == [(1, "Ari", 10), (2, "Bo", 3)]
 
 
-def test_ask_uses_database_values_after_fixed_intent_classification(
+def test_ask_uses_database_values_without_ai_classification(
     api_client, test_engine, monkeypatch
 ):
     from app.models import Ball
@@ -236,7 +257,11 @@ def test_ask_uses_database_values_after_fixed_intent_classification(
                 ),
             ]
         )
-    monkeypatch.setattr("app.routes.classify_match_question", lambda question: "score")
+    monkeypatch.setattr(
+        "app.routes.classify_match_question",
+        lambda question: pytest.fail("Ask must not call an LLM."),
+        raising=False,
+    )
 
     response = api_client.post(
         "/api/matches/demo/ask",
@@ -247,3 +272,35 @@ def test_ask_uses_database_values_after_fixed_intent_classification(
     assert response.json() == {
         "answer": "Harbor Hawks are 5/0 after 0.1 overs (run rate 30.00)."
     }
+
+    run_rate = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "What is the run rate?"},
+    )
+    top_scorer = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "Who is the top scorer?"},
+    )
+    unsupported = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "What is the weather?"},
+    )
+    current_over = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "Which over are we in?"},
+    )
+    last_ball = api_client.post(
+        "/api/matches/demo/ask",
+        json={"question": "What happened on the last ball?"},
+    )
+
+    assert run_rate.status_code == 200
+    assert run_rate.json() == {"answer": "The run rate is 30.00."}
+    assert top_scorer.status_code == 200
+    assert top_scorer.json() == {"answer": "Top scorer is A with 4 runs."}
+    assert unsupported.status_code == 200
+    assert "top scorer" in unsupported.json()["answer"]
+    assert current_over.json() == {
+        "answer": "Innings 1, over 1; the latest delivery was ball 2."
+    }
+    assert last_ball.json()["answer"].startswith("Ball 2:")
