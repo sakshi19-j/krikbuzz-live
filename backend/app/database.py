@@ -34,7 +34,12 @@ def create_database_engine(database_url: str) -> Engine:
             )
         url = url.set(drivername="postgresql+psycopg")
         connect_args["prepare_threshold"] = None
-        engine_options.update(pool_size=2, max_overflow=0, pool_timeout=5, pool_recycle=300)
+        engine_options.update(
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=5,
+            pool_recycle=300,
+        )
     elif url.drivername.startswith("sqlite"):
         connect_args["check_same_thread"] = False
 

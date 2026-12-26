@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
 
+from sqlalchemy.exc import OperationalError
+
 from app.live_match import ChatEvent, CommentaryEvent, ReplayBatch
 from app.live_ws import LiveMatchManager
 from app.models import Ball, Match
@@ -206,6 +208,131 @@ def test_join_replay_does_not_advance_existing_clients_past_unseen_events(
             await asyncio.wait_for(task, timeout=1)
 
     asyncio.run(scenario())
+
+
+def test_poller_retries_database_errors_without_closing_connected_clients(
+    monkeypatch,
+):
+    balls = [_ball(1), _ball(2)]
+    poll_state = {"calls": 0}
+
+    def fake_replay(match_id: str, since: int) -> ReplayBatch:
+        return ReplayBatch(
+            balls=[balls[0]] if since < 1 else [],
+            chats=[],
+            earliest_seq=1,
+            latest_seq=1,
+            latest_chat_seq=0,
+            replay_expired=False,
+        )
+
+    def fake_poll(
+        match_id: str, since: int, chat_since: int, **kwargs: int
+    ) -> ReplayBatch:
+        poll_state["calls"] += 1
+        if poll_state["calls"] == 1:
+            raise OperationalError("SELECT", {}, RuntimeError("statement timeout"))
+        return ReplayBatch(
+            balls=[balls[1]] if since < 2 else [],
+            chats=[],
+            earliest_seq=1,
+            latest_seq=2,
+            latest_chat_seq=0,
+            replay_expired=False,
+        )
+
+    monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
+    monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
+    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
+    monkeypatch.setattr("app.live_ws.POLL_RETRY_INITIAL_SECONDS", 0.01)
+    monkeypatch.setattr("app.live_ws.POLL_RETRY_MAX_SECONDS", 0.01)
+
+    async def scenario() -> None:
+        manager = LiveMatchManager()
+        socket = FakeWebSocket(ready_after=2)
+        assert await manager.connect(socket, "demo", 0)
+        await asyncio.wait_for(socket.ready.wait(), timeout=1)
+
+        assert [event["seq"] for event in socket.messages] == [1, 2]
+        assert socket.closed is None
+        assert poll_state["calls"] >= 2
+
+        task = manager._poll_task
+        await manager.disconnect(socket)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(scenario())
+
+
+def test_temporary_replay_database_error_requests_client_retry(monkeypatch):
+    def failed_replay(match_id: str, since: int) -> ReplayBatch:
+        raise OperationalError("SELECT", {}, RuntimeError("statement timeout"))
+
+    monkeypatch.setattr("app.live_ws.load_replay", failed_replay)
+
+    async def scenario() -> None:
+        manager = LiveMatchManager()
+        socket = FakeWebSocket()
+
+        assert not await manager.connect(socket, "demo", 0)
+        assert socket.closed == (
+            1013,
+            "Live feed temporarily unavailable; retrying.",
+        )
+
+    asyncio.run(scenario())
+
+
+def test_websocket_closes_before_vercel_function_limit(
+    api_client, monkeypatch
+):
+    class AcceptedManager:
+        disconnected = False
+
+        async def connect(self, websocket, match_id: str, since: int) -> bool:
+            await websocket.accept()
+            return True
+
+        async def disconnect(self, websocket) -> None:
+            self.disconnected = True
+
+    manager = AcceptedManager()
+    monkeypatch.setattr("app.routes.live_match_manager", manager)
+    monkeypatch.setattr("app.routes.WS_MAX_LIFETIME_SECONDS", 0.01)
+
+    with api_client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+        closed = websocket.receive()
+
+    assert closed["type"] == "websocket.close"
+    assert closed["code"] == 1012
+    assert manager.disconnected
+
+
+def test_websocket_lifetime_includes_initial_database_replay(
+    api_client, monkeypatch
+):
+    class SlowReplayManager:
+        disconnected = False
+
+        async def connect(self, websocket, match_id: str, since: int) -> bool:
+            await websocket.accept()
+            await asyncio.sleep(1)
+            return True
+
+        async def disconnect(self, websocket) -> None:
+            self.disconnected = True
+
+    manager = SlowReplayManager()
+    monkeypatch.setattr("app.routes.live_match_manager", manager)
+    monkeypatch.setattr("app.routes.WS_MAX_LIFETIME_SECONDS", 0.01)
+
+    with api_client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+        closed = websocket.receive()
+
+    assert closed["type"] == "websocket.close"
+    assert closed["code"] == 1012
+    assert manager.disconnected
 
 
 def test_websocket_route_replays_database_balls_and_accepts_reconnect_cursor(

@@ -20,13 +20,14 @@ flowchart LR
     API -->|fallback| Groq
 ```
 
-`vercel.json` pins the Vercel function region to `dub1`, near the selected Supabase region, and sets the Python function duration to 300 seconds. Vercel Services routes are currently a platform dependency; deployment and live WebSocket behavior have not yet been verified.
+`vercel.json` pins the Vercel function region to `dub1`, near the selected Supabase region, and sets the Python function duration to 300 seconds. Each WebSocket is closed by the app at 270 seconds so the client can reconnect with its last sequence before Vercel's function deadline.
 
 ## Match advancement and replay
 
 - Postgres is the source of truth. No ball cursor, lock, or broadcast state is shared between Vercel instances.
 - `advance_locked()` computes the deliveries due from `started_at` and inserts increasing sequence numbers within a transaction holding the match row lock. On Postgres, `advance_if_due()` first checks the clock without a row lock and obtains a transaction-scoped advisory try-lock before advancing. A busy poller skips the lock and reads committed events; it catches up on the next poll. This avoids queuing every Vercel instance on the hot match row while keeping advancement serialized. `(match_id, seq)` is the ball primary key.
-- One in-process `LiveMatchManager` poll task services that instance's connected matches about every 300 ms. It calls `poll_match()`, which advances only when a delivery is due and reads balls, chat, and cached AI commentary before broadcasting to that instance's sockets.
+- One in-process `LiveMatchManager` poll task services that instance's connected matches about every 300 ms. It calls `poll_match()`, which advances only when a delivery is due and reads balls, chat, and cached AI commentary before broadcasting to that instance's sockets. Transient SQLAlchemy errors are logged and retried with bounded exponential backoff; connected sockets stay open. An initial replay failure closes only the new socket with a retryable status.
+- Database work uses short-lived context-managed sessions. The WebSocket receive/idle loop holds no SQLAlchemy `Session`; sessions close before broadcasting or awaiting more client input. Each serverless instance has a one-connection SQLAlchemy pool for the Supabase transaction pooler.
 - A new socket replays all retained balls with `seq > since` in sequence order before joining live broadcasts. The client ignores duplicates, repairs a detected ball gap from the REST replay endpoint, responds to retention resets, and reconnects with its last sequence.
 - Catch-up after idle time is capped at 120 deliveries per `advance_locked()` call. Repeated calls continue catch-up; there is no unbounded single transaction.
 - `created_at` on each ball records database insertion time and is included in ball responses for delivery-latency measurement. It is not the scheduled due time for a ball inserted during catch-up.
@@ -57,8 +58,8 @@ Ball, chat, and prediction rows older than the current loop and the preceding 19
 This is a small-demo architecture, not a 100,000-concurrent-fan deployment design:
 
 1. Each Vercel instance with sockets polls Postgres and broadcasts only to its own in-memory socket set. Autoscaling multiplies database polling; there is no shared pub/sub broker to fan one poll result across instances.
-2. WebSocket connections consume function capacity and are expected to close at the platform duration limit; reconnect/replay handles this, but a large reconnect wave can amplify database reads.
-3. Prediction and chat mutations still serialize on the match row, which can become hot under a write burst. Polling uses a non-blocking transaction-scoped lock for due deliveries, but database reads still scale with the number of Vercel instances. The small per-instance SQLAlchemy pool can also time out during catch-up or bursts; the first live 50-client run exposed row-lock statement timeouts and pool exhaustion. The mitigation is deployed for retest, not yet production-verified.
+2. WebSocket connections consume function capacity and rotate at 270 seconds; reconnect/replay handles this, but a large reconnect wave can amplify database reads.
+3. Prediction and chat mutations still serialize on the match row, which can become hot under a write burst. Polling uses a non-blocking transaction-scoped lock for due deliveries, but database reads still scale with the number of Vercel instances. One-connection pools limit aggregate clients but can queue concurrent requests on the same instance; transient poll failures back off and retry. The latest live 50-client run had no gaps and replay passed, but p95 delivery latency was 2,290.10 ms, so production acceptance remains unmet.
 4. Chat writes and moderation-provider calls add per-message database and external-service work. AI provider rate limits, latency, and cost are not sized for viral traffic.
 5. Leaderboard aggregation is database-backed and periodically refreshed by clients; very high read volume would need caching/materialized aggregates.
 

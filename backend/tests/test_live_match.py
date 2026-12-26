@@ -10,6 +10,7 @@ from app.live_match import (
     DEMO_LOOP,
     MAX_BACKFILL_PER_ADVANCE,
     RETAINED_LOOPS,
+    _reserve_commentary_batch,
     advance_if_due,
     advance_locked,
     due_sequence,
@@ -253,6 +254,38 @@ def test_ai_commentary_is_batched_cached_and_not_regenerated(test_engine, monkey
     assert [ball.ai_commentary for ball in saved] == ["AI line.", "AI line."]
     assert [ball.ai_commentary_seq for ball in saved] == [1, 2]
     assert match is not None and match.last_commentary_seq == 2
+
+
+def test_commentary_reservation_does_not_lock_match_row(test_engine, monkeypatch):
+    monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
+    with Session(test_engine) as session, session.begin():
+        session.add(_match(datetime.now(timezone.utc), last_seq=1))
+        session.add(
+            Ball(
+                match_id="demo",
+                seq=1,
+                loop_no=0,
+                innings=1,
+                over=1,
+                legal_ball_number=1,
+                batter="A",
+                bowler="B",
+                bat_runs=1,
+                extra_runs=0,
+                extra_type="none",
+                runs_completed=1,
+                wicket=False,
+            )
+        )
+
+    def unexpected_match_lock(*args, **kwargs):
+        raise AssertionError("Commentary reservation must not lock the match row.")
+
+    monkeypatch.setattr("app.live_match._match_for_update", unexpected_match_lock)
+    claim_token, deliveries = _reserve_commentary_batch("demo")
+
+    assert claim_token
+    assert [delivery["seq"] for delivery in deliveries] == [1]
 
 
 def test_completed_over_scores_predictions_exactly_once(test_engine):

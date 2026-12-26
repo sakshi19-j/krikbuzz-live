@@ -2,6 +2,8 @@ from functools import lru_cache
 import json
 import logging
 import os
+from threading import Lock
+import time
 from typing import Literal, TypeVar, overload
 
 import httpx
@@ -15,8 +17,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 logger = logging.getLogger(__name__)
 
 AI_TIMEOUT_SECONDS = 5.0
+RATE_LIMIT_BACKOFF_SECONDS = 60.0
+MAX_RATE_LIMIT_BACKOFF_SECONDS = 300.0
 ModelT = TypeVar("ModelT", bound=BaseModel)
 QuestionIntent = Literal["score", "current_over", "last_ball", "leaderboard", "unsupported"]
+_provider_cooldowns: dict[str, float] = {}
+_provider_rate_limit_counts: dict[str, int] = {}
+_provider_cooldown_lock = Lock()
 
 
 class AIConfigurationError(RuntimeError):
@@ -77,6 +84,65 @@ def _provider_keys() -> list[tuple[str, str]]:
             "Configure GEMINI_API_KEY or GROQ_API_KEY to enable AI features."
         )
     return configured
+
+
+def _provider_rate_limit_status(error: Exception) -> int | None:
+    response = getattr(error, "response", None)
+    candidates = (
+        getattr(error, "status_code", None),
+        getattr(error, "code", None),
+        getattr(error, "status", None),
+        getattr(response, "status_code", None),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+def _retry_after_seconds(error: Exception) -> float:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    raw_value = headers.get("retry-after") if headers is not None else None
+    try:
+        retry_after = float(raw_value)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(max(retry_after, 0.0), MAX_RATE_LIMIT_BACKOFF_SECONDS)
+
+
+def _provider_cooldown_remaining(provider: str) -> float:
+    with _provider_cooldown_lock:
+        return max(0.0, _provider_cooldowns.get(provider, 0.0) - time.monotonic())
+
+
+def _record_rate_limit(provider: str, error: Exception) -> bool:
+    if _provider_rate_limit_status(error) != 429:
+        return False
+
+    retry_after = _retry_after_seconds(error)
+    with _provider_cooldown_lock:
+        failure_count = _provider_rate_limit_counts.get(provider, 0) + 1
+        _provider_rate_limit_counts[provider] = failure_count
+        exponential_backoff = min(
+            RATE_LIMIT_BACKOFF_SECONDS * (2 ** min(failure_count - 1, 3)),
+            MAX_RATE_LIMIT_BACKOFF_SECONDS,
+        )
+        delay = min(
+            max(exponential_backoff, retry_after),
+            MAX_RATE_LIMIT_BACKOFF_SECONDS,
+        )
+        _provider_cooldowns[provider] = max(
+            _provider_cooldowns.get(provider, 0.0),
+            time.monotonic() + delay,
+        )
+    return True
+
+
+def _clear_provider_cooldown(provider: str) -> None:
+    with _provider_cooldown_lock:
+        _provider_cooldowns.pop(provider, None)
+        _provider_rate_limit_counts.pop(provider, None)
 
 
 def _groq_schema(schema: dict[str, object]) -> dict[str, object]:
@@ -198,11 +264,21 @@ def generate_text(
     schema = response_model.model_json_schema() if response_model is not None else None
 
     for provider, api_key in _provider_keys():
+        cooldown_remaining = _provider_cooldown_remaining(provider)
+        if cooldown_remaining:
+            logger.info(
+                "%s is rate-limited; skipping it for %.1f more seconds.",
+                provider,
+                cooldown_remaining,
+            )
+            continue
+
         try:
             if provider == "Gemini":
                 output = _call_gemini(api_key, system_instruction, prompt, schema)
             else:
                 output = _call_groq(api_key, system_instruction, prompt, schema)
+            _clear_provider_cooldown(provider)
             if response_model is None:
                 return output
             try:
@@ -219,11 +295,18 @@ def generate_text(
             httpx.HTTPError,
             TimeoutError,
         ) as exc:
-            logger.warning(
-                "%s request failed (%s); trying the configured fallback if available.",
-                provider,
-                type(exc).__name__,
-            )
+            rate_limited = _record_rate_limit(provider, exc)
+            if rate_limited:
+                logger.warning(
+                    "%s returned HTTP 429; backing off and trying the configured fallback.",
+                    provider,
+                )
+            else:
+                logger.warning(
+                    "%s request failed (%s); trying the configured fallback if available.",
+                    provider,
+                    type(exc).__name__,
+                )
 
     raise AIProviderUnavailable(
         "No configured AI provider returned a usable response."

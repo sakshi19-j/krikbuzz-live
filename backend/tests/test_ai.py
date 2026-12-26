@@ -15,6 +15,12 @@ from app.ai import (
 from google.genai._interactions import APIError as GeminiInteractionsAPIError
 
 
+class RateLimitedGeminiError(GeminiInteractionsAPIError):
+    @property
+    def status_code(self) -> int:
+        return 429
+
+
 def test_structured_ai_output_falls_back_to_groq(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
@@ -65,6 +71,30 @@ def test_gemini_interactions_api_error_falls_back_to_groq(monkeypatch):
     result = generate_text("system", "question", QuestionClassification)
 
     assert result.intent == "score"
+
+
+def test_gemini_429_falls_back_and_skips_provider_during_backoff(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setattr("app.ai._provider_cooldowns", {})
+    monkeypatch.setattr("app.ai._provider_rate_limit_counts", {})
+    gemini = Mock(
+        side_effect=RateLimitedGeminiError(
+            "Gemini rate limited",
+            request=None,
+            body=None,
+        )
+    )
+    groq = Mock(return_value='{"intent":"score"}')
+    monkeypatch.setattr("app.ai._call_gemini", gemini)
+    monkeypatch.setattr("app.ai._call_groq", groq)
+
+    first = generate_text("system", "question", QuestionClassification)
+    second = generate_text("system", "question", QuestionClassification)
+
+    assert first.intent == second.intent == "score"
+    assert gemini.call_count == 1
+    assert groq.call_count == 2
 
 
 def test_ai_configuration_and_provider_failures_are_explicit(monkeypatch):

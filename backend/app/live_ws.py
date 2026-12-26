@@ -19,6 +19,17 @@ from app.schemas import BallResponse, ChatResponse
 
 logger = logging.getLogger(__name__)
 
+POLL_INTERVAL_SECONDS = 0.3
+POLL_RETRY_INITIAL_SECONDS = 0.5
+POLL_RETRY_MAX_SECONDS = 5.0
+
+
+def _database_error_type(error: SQLAlchemyError) -> str:
+    cause = getattr(error, "orig", None) or error.__cause__
+    if cause is None:
+        return type(error).__name__
+    return f"{type(error).__name__}/{type(cause).__name__}"
+
 
 class LiveMatchManager:
     def __init__(self) -> None:
@@ -40,13 +51,24 @@ class LiveMatchManager:
             except MatchNotFound:
                 await websocket.close(code=1008, reason="Match not found.")
                 return False
-            except (DatabaseConfigurationError, SQLAlchemyError) as exc:
+            except DatabaseConfigurationError as exc:
                 logger.error(
-                    "WebSocket replay failed after database error (%s).",
+                    "WebSocket replay is unavailable because database configuration "
+                    "failed (%s).",
                     type(exc).__name__,
                 )
                 await websocket.close(
-                    code=1011, reason="Live feed temporarily unavailable."
+                    code=1011, reason="Live feed is not configured."
+                )
+                return False
+            except SQLAlchemyError as exc:
+                logger.warning(
+                    "WebSocket replay failed after database error (%s); "
+                    "the client may reconnect and retry.",
+                    _database_error_type(exc),
+                )
+                await websocket.close(
+                    code=1013, reason="Live feed temporarily unavailable; retrying."
                 )
                 return False
 
@@ -111,81 +133,104 @@ class LiveMatchManager:
                 self._clients[match_id].discard(client)
 
     async def _poll(self) -> None:
-        try:
-            while True:
-                async with self._lock:
-                    match_ids = tuple(self._clients)
-                    if not match_ids:
-                        self._poll_task = None
-                        return
+        failure_count = 0
+        while True:
+            poll_failed = False
+            async with self._lock:
+                match_ids = tuple(self._clients)
+                if not match_ids:
+                    self._poll_task = None
+                    return
 
-                    for match_id in match_ids:
-                        try:
-                            batch = await asyncio.to_thread(
-                                poll_match,
-                                match_id,
-                                self._ball_cursors.get(match_id, 0),
-                                self._chat_cursors.get(match_id, 0),
-                                commentary_since=self._commentary_cursors.get(
-                                    match_id, 0
-                                ),
-                            )
-                        except MatchNotFound:
-                            await self._close_match(match_id, 1008, "Match not found.")
-                            continue
+                for match_id in match_ids:
+                    try:
+                        batch = await asyncio.to_thread(
+                            poll_match,
+                            match_id,
+                            self._ball_cursors.get(match_id, 0),
+                            self._chat_cursors.get(match_id, 0),
+                            commentary_since=self._commentary_cursors.get(
+                                match_id, 0
+                            ),
+                        )
+                    except MatchNotFound:
+                        await self._close_match(match_id, 1008, "Match not found.")
+                        continue
+                    except DatabaseConfigurationError as exc:
+                        logger.error(
+                            "WebSocket polling cannot use the database (%s).",
+                            type(exc).__name__,
+                        )
+                        await self._close_match(
+                            match_id, 1011, "Live feed is not configured."
+                        )
+                        continue
+                    except SQLAlchemyError as exc:
+                        logger.warning(
+                            "WebSocket poll failed after database error (%s); "
+                            "the shared poller will retry.",
+                            _database_error_type(exc),
+                        )
+                        poll_failed = True
+                        continue
 
-                        if batch.replay_expired:
-                            await self._broadcast(
-                                match_id,
-                                {"type": "reset", "earliestSeq": batch.earliest_seq},
-                            )
-                        for ball in batch.balls:
-                            await self._broadcast(
-                                match_id,
-                                BallResponse.model_validate(ball).model_dump(mode="json"),
-                            )
-                        for chat in batch.chats:
-                            await self._broadcast(
-                                match_id,
-                                ChatResponse(
-                                    seq=chat.seq,
-                                    user_id=chat.user_id,
-                                    name=chat.name,
-                                    text=chat.text,
-                                ).model_dump(mode="json"),
-                            )
-                        for commentary in batch.commentaries:
-                            await self._broadcast(
-                                match_id,
-                                {
-                                    "type": "commentary",
-                                    "seq": commentary.seq,
-                                    "commentarySeq": commentary.commentary_seq,
-                                    "text": commentary.text,
-                                },
-                            )
+                    if batch.replay_expired:
+                        await self._broadcast(
+                            match_id,
+                            {"type": "reset", "earliestSeq": batch.earliest_seq},
+                        )
+                    for ball in batch.balls:
+                        await self._broadcast(
+                            match_id,
+                            BallResponse.model_validate(ball).model_dump(mode="json"),
+                        )
+                    for chat in batch.chats:
+                        await self._broadcast(
+                            match_id,
+                            ChatResponse(
+                                seq=chat.seq,
+                                user_id=chat.user_id,
+                                name=chat.name,
+                                text=chat.text,
+                            ).model_dump(mode="json"),
+                        )
+                    for commentary in batch.commentaries:
+                        await self._broadcast(
+                            match_id,
+                            {
+                                "type": "commentary",
+                                "seq": commentary.seq,
+                                "commentarySeq": commentary.commentary_seq,
+                                "text": commentary.text,
+                            },
+                        )
 
-                        self._ball_cursors[match_id] = batch.latest_seq
-                        self._chat_cursors[match_id] = batch.latest_chat_seq
-                        self._commentary_cursors[
-                            match_id
-                        ] = batch.latest_commentary_seq
-                        if batch.balls or self._commentary_more.get(match_id, False):
-                            self._schedule_commentary(match_id)
-                        if not self._clients.get(match_id):
-                            self._clients.pop(match_id, None)
-                            self._ball_cursors.pop(match_id, None)
-                            self._chat_cursors.pop(match_id, None)
-                            self._commentary_cursors.pop(match_id, None)
-                            self._commentary_more.pop(match_id, None)
-                            self._commentary_retry_after.pop(match_id, None)
-                await asyncio.sleep(0.3)
-        except (DatabaseConfigurationError, SQLAlchemyError) as exc:
-            logger.error(
-                "WebSocket polling stopped after database error (%s).",
-                type(exc).__name__,
-            )
-            await self._close_all(1011, "Live feed temporarily unavailable.")
+                    self._ball_cursors[match_id] = batch.latest_seq
+                    self._chat_cursors[match_id] = batch.latest_chat_seq
+                    self._commentary_cursors[
+                        match_id
+                    ] = batch.latest_commentary_seq
+                    if batch.balls or self._commentary_more.get(match_id, False):
+                        self._schedule_commentary(match_id)
+                    if not self._clients.get(match_id):
+                        self._clients.pop(match_id, None)
+                        self._ball_cursors.pop(match_id, None)
+                        self._chat_cursors.pop(match_id, None)
+                        self._commentary_cursors.pop(match_id, None)
+                        self._commentary_more.pop(match_id, None)
+                        self._commentary_retry_after.pop(match_id, None)
+
+            if poll_failed:
+                failure_count += 1
+                retry_delay = min(
+                    POLL_RETRY_MAX_SECONDS,
+                    POLL_RETRY_INITIAL_SECONDS
+                    * (2 ** min(failure_count - 1, 4)),
+                )
+                await asyncio.sleep(retry_delay)
+            else:
+                failure_count = 0
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     def _schedule_commentary(self, match_id: str) -> None:
         if time.monotonic() < self._commentary_retry_after.get(match_id, 0):
@@ -250,12 +295,5 @@ class LiveMatchManager:
                 await client.close(code=code, reason=reason)
             except (OSError, RuntimeError, WebSocketDisconnect):
                 pass
-
-    async def _close_all(self, code: int, reason: str) -> None:
-        async with self._lock:
-            for match_id in tuple(self._clients):
-                await self._close_match(match_id, code, reason)
-            self._poll_task = None
-
 
 live_match_manager = LiveMatchManager()

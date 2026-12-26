@@ -467,7 +467,8 @@ def _reserve_commentary_batch(
     claim_token = str(uuid4())
     with Session(get_engine(), expire_on_commit=False) as session:
         with session.begin():
-            _match_for_update(session, match_id)
+            if session.get(Match, match_id) is None:
+                raise MatchNotFound(match_id)
             deliveries = session.scalars(
                 select(Ball)
                 .where(

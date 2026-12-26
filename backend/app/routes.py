@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
@@ -50,6 +51,7 @@ from app.schemas import (
 )
 
 router = APIRouter()
+WS_MAX_LIFETIME_SECONDS = 270
 
 
 @router.post(
@@ -159,11 +161,40 @@ async def live_match_socket(websocket: WebSocket) -> None:
         return
 
     try:
-        connected = await live_match_manager.connect(websocket, match_id, since)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WS_MAX_LIFETIME_SECONDS
+        try:
+            connected = await asyncio.wait_for(
+                live_match_manager.connect(websocket, match_id, since),
+                timeout=max(0.0, deadline - loop.time()),
+            )
+        except TimeoutError:
+            await websocket.close(
+                code=1012,
+                reason="Refreshing live connection.",
+            )
+            return
         if not connected:
             return
         while True:
-            await websocket.receive_text()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                await websocket.close(
+                    code=1012,
+                    reason="Refreshing live connection.",
+                )
+                return
+            try:
+                await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                await websocket.close(
+                    code=1012,
+                    reason="Refreshing live connection.",
+                )
+                return
     except WebSocketDisconnect:
         pass
     finally:

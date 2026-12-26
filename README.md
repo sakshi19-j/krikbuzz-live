@@ -73,14 +73,14 @@ It snapshots the current ball sequence, connects 50 clients, checks every subseq
 
 **Local load-test result:** 50 clients against an isolated local SQLite API for 15 seconds; 6 balls, maximum insert-to-client latency 987.81 ms, p95 986.83 ms, no missing deliveries, and reconnect replay passed at the default 1-second threshold. SQLite's timestamp precision and single-process topology make this a smoke test, not a production-capacity result.
 
-**Live-link load-test result:** Acceptance is still failing. The first 50-client run observed 13 balls, 11 missing client-ball deliveries, a sequence gap at 3653, and failed reconnect replay; Vercel logs confirmed Postgres row-lock waits and SQLAlchemy pool exhaustion. Commit `9ce35f0` added and pushed a non-blocking poll-lock mitigation. The next run observed balls 4177–4187 with zero missing deliveries and successful reconnect replay, but maximum insertion-to-client latency was 10,092.77 ms, p95 was 6,124.09 ms, and two clients reported skipping seq 4175 before 4176. A follow-up WebSocket cursor-race fix now has a focused passing test but has not yet been pushed or live-verified. The 1-second latency and gap acceptance criteria remain unmet.
+**Live-link load-test result:** Acceptance is still failing. The first 50-client run observed 13 balls, 11 missing client-ball deliveries, a sequence gap at 3653, and failed reconnect replay; Vercel logs showed Postgres row-lock waits and SQLAlchemy pool exhaustion. Commits `9ce35f0` and `3ab010d` added the non-blocking poll-lock and WebSocket cursor-race mitigations. The latest valid 50-client run observed 13 balls (4942–4954), zero missing deliveries, no sequence errors, and successful reconnect replay, but max latency was 2,492.92 ms and p95 was 2,290.10 ms. One intervening run received no new balls in 30 seconds. Vercel reports `3ab010d` as Production/Ready; additional pool, retry, socket-rotation, and AI-rate-limit fixes are being validated locally and are not yet deployed. The required 1-second latency threshold is not met.
 
 ## Feature status
 
 - Implemented locally: authentication and roles, match scoring/feed, replay and automatic reconnect, predictions/leaderboard, chat, Ask, and AI commentary/moderation.
 - API tests, local browser checks, migrations, and frontend build/lint have passed. See [`PROGRESS.md`](./PROGRESS.md) for phase-by-phase evidence and known issues.
 - **Gemini direct availability is unverified:** a real SDK 2.x request timed out, including a diagnostic attempt with a 25-second timeout. The Gemini-first path did fall back successfully to Groq in a real question-classification smoke test.
-- **Deployment and live WebSockets:** The public Vercel frontend and health endpoint returned 200. Live WebSocket acceptance failed under 50 clients; the lock-contention mitigation still needs redeployment and a passing rerun.
+- **Deployment and live WebSockets:** The public Vercel frontend and health endpoint returned 200. Vercel reports commit `3ab010d` as Production/Ready, but the 50-client live acceptance threshold still fails on latency; see the test log above and [`PROGRESS.md`](./PROGRESS.md).
 - PWA offline scorecard and voice Ask are intentionally deferred until all earlier delivery checks pass.
 
 ## AI usage log
@@ -92,6 +92,6 @@ It snapshots the current ball sequence, connects 50 clients, checks every subseq
 
 ## Deployment
 
-The repository contains a single-project Vercel Services configuration in [`vercel.json`](./vercel.json), routing `/api/*` and `/ws` to FastAPI and other paths to Vite. The function region is `dub1`, and Python functions have `maxDuration: 300`. Configure environment variables in the Vercel project settings without sharing their values in chat. Deployment and live validation are still pending.
+The repository contains a single-project Vercel Services configuration in [`vercel.json`](./vercel.json), routing `/api/*` and `/ws` to FastAPI and other paths to Vite. The function region is `dub1`, and Python functions have `maxDuration: 300`; the app rotates WebSockets before that limit. Configure environment variables in the Vercel project settings without sharing their values in chat. Live 50-client acceptance is still pending.
 
 See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the data flow, schema, trade-offs, and scaling limits.
