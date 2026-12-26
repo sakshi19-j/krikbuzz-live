@@ -19,7 +19,7 @@
 - Node available: `Node v22.14.0`; npm `10.9.2`.
 - Workspace `E:\krikbuzz-live` was empty and is not currently a Git repository; no remote is configured.
 - No software was installed.
-- Phase 0 files were verified locally. A local Git commit can be created, but pushing is blocked until a GitHub remote is supplied.
+- Phase 0 was committed locally as `f3b5152`; pushing is blocked until a GitHub remote is supplied.
 - Next: choose a project layout, then implement and test one phase at a time. Pause for GitHub, Vercel, Supabase, and AI-provider credentials when those integrations are ready; credentials must be entered locally or in provider dashboards, not in chat.
 - Before implementing provider integrations, check current official documentation for Vercel Python, Vercel WebSockets, Gemini, and Groq.
 
