@@ -24,9 +24,13 @@ def create_database_engine(database_url: str) -> Engine:
     engine_options: dict[str, object] = {"pool_pre_ping": True}
 
     if url.drivername in {"postgres", "postgresql"} or url.drivername.startswith("postgresql+"):
-        if not url.host or not url.host.endswith(".pooler.supabase.com"):
+        if (
+            not url.host
+            or "@" in url.host
+            or not url.host.endswith(".pooler.supabase.com")
+        ):
             raise DatabaseConfigurationError(
-                "DATABASE_URL must use a Supabase connection-pooler host."
+                "DATABASE_URL must use a valid Supabase pooler URI; URL-encode reserved password characters."
             )
         url = url.set(drivername="postgresql+psycopg")
         connect_args["prepare_threshold"] = None

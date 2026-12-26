@@ -16,8 +16,15 @@ def test_postgres_urls_use_psycopg_for_supabase_pooler():
 
 
 def test_postgres_urls_require_the_supabase_connection_pooler():
-    with pytest.raises(DatabaseConfigurationError, match="connection-pooler"):
+    with pytest.raises(DatabaseConfigurationError, match="pooler URI"):
         create_database_engine("postgresql://localhost:5432/app")
+
+
+def test_pooler_uri_rejects_an_unencoded_at_sign_in_the_password():
+    with pytest.raises(DatabaseConfigurationError, match="URL-encode"):
+        create_database_engine(
+            "postgresql://test-user:p@ss@aws-0-eu-west-1.pooler.supabase.com:6543/app"
+        )
 
 
 def test_database_backed_routes_fail_clearly_without_database_url(monkeypatch):
