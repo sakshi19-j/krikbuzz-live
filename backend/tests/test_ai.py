@@ -151,3 +151,24 @@ def test_commentary_batch_requires_exact_delivery_sequence(monkeypatch):
     )
     with pytest.raises(AIResponseError, match="sequence"):
         generate_commentary_batch([{"seq": 4, "bat_runs": 4}])
+
+
+def test_commentary_batch_reorders_valid_lines_to_delivery_sequence(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "app.ai._call_groq",
+        lambda *args: (
+            '{"lines":[{"seq":5,"text":"A dot ball."},'
+            '{"seq":4,"text":"A boundary."}]}'
+        ),
+    )
+
+    result = generate_commentary_batch(
+        [{"seq": 4, "bat_runs": 4}, {"seq": 5, "bat_runs": 0}]
+    )
+
+    assert [(line.seq, line.text) for line in result.lines] == [
+        (4, "A boundary."),
+        (5, "A dot ball."),
+    ]

@@ -385,8 +385,10 @@ def generate_commentary_batch(
     )
     expected = [int(delivery["seq"]) for delivery in deliveries]
     actual = [line.seq for line in result.lines]
-    if actual != expected:
+    lines_by_seq = {line.seq: line for line in result.lines}
+    if len(lines_by_seq) != len(actual) or set(lines_by_seq) != set(expected):
         raise AIResponseError(
-            "Commentary output did not match the requested delivery sequence."
+            "Commentary output sequence mismatch "
+            f"(expected {expected}, received {actual})."
         )
-    return result
+    return CommentaryBatch(lines=[lines_by_seq[seq] for seq in expected])

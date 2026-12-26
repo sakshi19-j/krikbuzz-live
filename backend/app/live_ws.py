@@ -265,8 +265,9 @@ class LiveMatchManager:
         except (AIProviderUnavailable, AIResponseError) as exc:
             retry_seconds = 15
             logger.warning(
-                "AI commentary generation failed (%s).",
+                "AI commentary generation failed (%s): %s",
                 type(exc).__name__,
+                str(exc),
             )
         except MatchNotFound:
             logger.warning("AI commentary skipped because the match no longer exists.")
