@@ -73,7 +73,7 @@ It snapshots the current ball sequence, connects 50 clients, checks every subseq
 
 **Local load-test result:** 50 clients against an isolated local SQLite API for 15 seconds; 6 balls, maximum insert-to-client latency 987.81 ms, p95 986.83 ms, no missing deliveries, and reconnect replay passed at the default 1-second threshold. SQLite's timestamp precision and single-process topology make this a smoke test, not a production-capacity result.
 
-**Live-link load-test status:** Not run; this project has not yet been deployed to Vercel. A local test is not a substitute for the requested live 50-client run.
+**Live-link load-test result:** Failed acceptance. On the provided Vercel URL, 50 clients observed 13 balls; maximum insertion-to-client latency was 684.99 ms and p95 was 579.13 ms, but 11 client-ball deliveries were missing, clients reported a sequence gap at 3653, and reconnect replay failed. `/api/health` and the frontend returned 200, but a subsequent full ball replay returned HTTP 500 and a smaller-cursor replay did not return within 40 seconds. This needs Vercel function logs before its cause can be identified; the live test is not a pass.
 
 ## Feature status
 

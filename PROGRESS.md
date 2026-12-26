@@ -80,6 +80,13 @@
 - Added setup, test/load-test instructions, deployment/AI status, and AI usage log to `README.md`; documented the event flow, data model, retention, trade-offs, and 100,000-fan limitations in `ARCHITECTURE.md`.
 - Verification: `python -m pytest` passed (39 tests); backend and load-test compilation passed; `npm run build` and `npm run lint` passed; Pylance reported no errors in the modified Python schema/load-test or TypeScript API client.
 
+## Phase 7 - Vercel deployment and live validation (in progress)
+
+- The user provided a Vercel project URL. The frontend returned HTTP 200 and `GET /api/health` returned the exact `{"status":"ok"}` contract.
+- Live 50-client load-test attempt failed: 13 balls observed, maximum insertion-to-client latency 684.99 ms, p95 579.13 ms, 11 missing client-ball deliveries, repeated sequence-gap reports at seq 3653, and reconnect replay failed.
+- After the load run, `GET /api/matches` returned 200, but `GET /api/matches/demo/balls?since=0` returned HTTP 500; a request with a shorter cursor did not return within 40 seconds and was stopped. A separate one-client replay check could not proceed because its initial ball-list request returned HTTP 500.
+- The cause is not established from client-visible responses. Check sanitized Vercel function logs and Supabase pooler health before changing backend behavior or declaring live WebSocket support successful. No secrets or environment values were displayed.
+
 ## Delivery notes
 
 - Commit and push completed phases. Do not claim deployment, live WebSocket, provider, or load-test success until actually verified.
