@@ -84,3 +84,9 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
     if user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required.")
     return user
+
+
+def require_fan(user: User = Depends(get_current_user)) -> User:
+    if user.role != "fan":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Fan role required.")
+    return user

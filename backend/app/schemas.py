@@ -79,3 +79,51 @@ class BallResponse(BaseModel):
 
 class BallListResponse(BaseModel):
     balls: list[BallResponse]
+
+
+class PredictionRequest(BaseModel):
+    innings: int = Field(ge=1, le=2)
+    over: int = Field(ge=1, le=20)
+    bucket: Literal["0-5", "6-10", "11+"]
+
+
+class PredictionResponse(BaseModel):
+    id: int
+    loop_no: int
+    innings: int
+    over: int
+    bucket: Literal["0-5", "6-10", "11+"]
+    points: int | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ChatRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+    @field_validator("text")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("Chat text cannot be blank.")
+        return text
+
+
+class ChatResponse(BaseModel):
+    type: Literal["chat"] = "chat"
+    seq: int
+    user_id: str
+    name: str
+    text: str
+
+
+class LeaderboardEntry(BaseModel):
+    rank: int
+    user_id: str
+    name: str
+    points: int
+
+
+class LeaderboardResponse(BaseModel):
+    entries: list[LeaderboardEntry]

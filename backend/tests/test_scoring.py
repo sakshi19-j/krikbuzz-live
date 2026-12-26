@@ -36,6 +36,17 @@ def test_sixth_legal_ball_completes_over_and_changes_ends():
     assert score.run_rate == 5.0
 
 
+def test_new_batter_takes_non_striker_end_after_wicket_on_last_ball():
+    score = Scoreboard(
+        legal_balls=5,
+        striker="A",
+        non_striker="B",
+    ).apply(Delivery(bat_runs=0, wicket=True, next_batter="C"))
+
+    assert score.legal_balls == 6
+    assert (score.striker, score.non_striker) == ("B", "C")
+
+
 def test_no_ball_penalty_is_not_counted_as_a_completed_run():
     score = Scoreboard(striker="A", non_striker="B").apply(
         Delivery(

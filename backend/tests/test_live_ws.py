@@ -1,0 +1,192 @@
+import asyncio
+from datetime import datetime, timezone
+
+from app.live_match import ChatEvent, ReplayBatch
+from app.live_ws import LiveMatchManager
+from app.models import Ball, Match
+
+
+def _ball(seq: int) -> Ball:
+    return Ball(
+        match_id="demo",
+        seq=seq,
+        loop_no=0,
+        innings=1,
+        over=1,
+        legal_ball_number=seq,
+        batter="Batter",
+        bowler="Bowler",
+        bat_runs=seq,
+        extra_runs=0,
+        extra_type="none",
+        runs_completed=seq,
+        wicket=False,
+    )
+
+
+class FakeWebSocket:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, object]] = []
+        self.ready = asyncio.Event()
+        self.closed: tuple[int, str] | None = None
+
+    async def accept(self) -> None:
+        return None
+
+    async def send_json(self, message: dict[str, object]) -> None:
+        self.messages.append(message)
+        if len(self.messages) >= 4:
+            self.ready.set()
+
+    async def close(self, code: int, reason: str) -> None:
+        self.closed = (code, reason)
+
+
+def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
+    monkeypatch,
+):
+    state = {"latest": 2, "chat": 1, "published": False}
+    balls = [_ball(seq) for seq in (1, 2, 3)]
+
+    def fake_replay(match_id: str, since: int) -> ReplayBatch:
+        return ReplayBatch(
+            balls=[ball for ball in balls if since < ball.seq <= state["latest"]],
+            chats=[],
+            earliest_seq=1,
+            latest_seq=state["latest"],
+            latest_chat_seq=state["chat"],
+            replay_expired=False,
+        )
+
+    def fake_poll(match_id: str, since: int, chat_since: int) -> ReplayBatch:
+        if not state["published"]:
+            state.update(latest=3, chat=2, published=True)
+            return ReplayBatch(
+                balls=[balls[2]],
+                chats=[ChatEvent(seq=2, user_id="fan", name="Fan", text="Go!")],
+                earliest_seq=1,
+                latest_seq=3,
+                latest_chat_seq=2,
+                replay_expired=False,
+            )
+        return ReplayBatch(
+            balls=[],
+            chats=[],
+            earliest_seq=1,
+            latest_seq=state["latest"],
+            latest_chat_seq=state["chat"],
+            replay_expired=False,
+        )
+
+    monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
+    monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
+
+    async def scenario() -> None:
+        manager = LiveMatchManager()
+        first = FakeWebSocket()
+        assert await manager.connect(first, "demo", 0)
+        await asyncio.wait_for(first.ready.wait(), timeout=1)
+
+        assert [(event["type"], event.get("seq")) for event in first.messages] == [
+            ("ball", 1),
+            ("ball", 2),
+            ("ball", 3),
+            ("chat", 2),
+        ]
+
+        reconnected = FakeWebSocket()
+        assert await manager.connect(reconnected, "demo", 2)
+        assert [(event["type"], event.get("seq")) for event in reconnected.messages] == [
+            ("ball", 3)
+        ]
+
+        task = manager._poll_task
+        await manager.disconnect(first)
+        await manager.disconnect(reconnected)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(scenario())
+
+
+def test_websocket_route_replays_database_balls_and_accepts_reconnect_cursor(
+    api_client, test_engine, monkeypatch
+):
+    from sqlalchemy.orm import Session
+
+    monkeypatch.setattr("app.live_match.get_engine", lambda: test_engine)
+    monkeypatch.setattr("app.routes.live_match_manager", LiveMatchManager())
+    with Session(test_engine) as session, session.begin():
+        session.add(
+            Match(
+                id="demo",
+                title="Demo T20",
+                home_team="Harbor Hawks",
+                away_team="Metro Meteors",
+                status="live",
+                started_at=datetime.now(timezone.utc),
+                last_seq=1,
+            )
+        )
+        session.add(_ball(1))
+
+    with api_client.websocket_connect("/ws?matchId=demo&since=0") as websocket:
+        assert websocket.receive_json()["seq"] == 1
+
+    with api_client.websocket_connect("/ws?matchId=demo&since=1"):
+        pass
+
+
+def test_websocket_signals_when_replay_cursor_predates_retention(monkeypatch):
+    monkeypatch.setattr(
+        "app.live_ws.load_replay",
+        lambda match_id, since: ReplayBatch(
+            balls=[_ball(101)],
+            chats=[],
+            earliest_seq=100,
+            latest_seq=101,
+            latest_chat_seq=0,
+            replay_expired=True,
+        ),
+    )
+    monkeypatch.setattr(
+        "app.live_ws.poll_match",
+        lambda match_id, since, chat_since: ReplayBatch(
+            balls=[],
+            chats=[],
+            earliest_seq=100,
+            latest_seq=101,
+            latest_chat_seq=0,
+            replay_expired=False,
+        ),
+    )
+
+    async def scenario() -> None:
+        manager = LiveMatchManager()
+        socket = FakeWebSocket()
+        assert await manager.connect(socket, "demo", 1)
+        assert socket.messages == [
+            {"type": "reset", "earliestSeq": 100},
+            {
+                "type": "ball",
+                "seq": 101,
+                "loop_no": 0,
+                "innings": 1,
+                "over": 1,
+                "legal_ball_number": 101,
+                "batter": "Batter",
+                "bowler": "Bowler",
+                "bat_runs": 101,
+                "extra_runs": 0,
+                "extra_type": "none",
+                "runs_completed": 101,
+                "wicket": False,
+                "total_runs": 101,
+            },
+        ]
+        task = manager._poll_task
+        await manager.disconnect(socket)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(scenario())

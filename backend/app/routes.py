@@ -1,16 +1,44 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth import AuthConfigurationError, create_access_token, hash_password, verify_password
+from app.auth import (
+    AuthConfigurationError,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    require_admin,
+    require_fan,
+    verify_password,
+)
 from app.database import get_session
-from app.models import Ball, Match, User, UserRole
+from app.live_match import advance_locked, due_sequence
+from app.live_ws import live_match_manager
+from app.models import Ball, ChatMessage, Match, Prediction, User, UserRole
+from app.moderation import is_blocklisted
 from app.schemas import (
     AuthResponse,
     BallListResponse,
+    ChatRequest,
+    ChatResponse,
+    LeaderboardEntry,
+    LeaderboardResponse,
     LoginRequest,
     MatchResponse,
+    PredictionRequest,
+    PredictionResponse,
     SignupRequest,
     UserResponse,
 )
@@ -78,8 +106,13 @@ def list_balls(
     since: int = Query(default=0, ge=0),
     session: Session = Depends(get_session),
 ) -> BallListResponse:
-    if session.get(Match, match_id) is None:
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    advance_locked(session, match)
+    session.commit()
 
     balls = session.scalars(
         select(Ball)
@@ -87,3 +120,236 @@ def list_balls(
         .order_by(Ball.seq)
     ).all()
     return BallListResponse(balls=list(balls))
+
+
+@router.post(
+    "/api/matches/{match_id}/simulate",
+    response_model=BallListResponse,
+)
+def simulate_match(
+    match_id: str,
+    _: User = Depends(require_admin),
+    session: Session = Depends(get_session),
+) -> BallListResponse:
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    inserted = advance_locked(session, match)
+    session.commit()
+    return BallListResponse(balls=inserted)
+
+
+@router.websocket("/ws")
+async def live_match_socket(websocket: WebSocket) -> None:
+    match_id = websocket.query_params.get("matchId")
+    raw_since = websocket.query_params.get("since", "0")
+    try:
+        since = int(raw_since)
+    except ValueError:
+        await websocket.close(code=1008, reason="since must be a non-negative integer.")
+        return
+    if not match_id or since < 0:
+        await websocket.close(code=1008, reason="A matchId and valid since cursor are required.")
+        return
+
+    try:
+        connected = await live_match_manager.connect(websocket, match_id, since)
+        if not connected:
+            return
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await live_match_manager.disconnect(websocket)
+
+
+def _next_over(session: Session, match: Match) -> tuple[int, int, int]:
+    last_ball = session.scalar(
+        select(Ball)
+        .where(Ball.match_id == match.id)
+        .order_by(Ball.seq.desc())
+        .limit(1)
+    )
+    if last_ball is None:
+        return 0, 1, 1
+
+    if last_ball.over < 20:
+        return last_ball.loop_no, last_ball.innings, last_ball.over + 1
+    if last_ball.innings == 1:
+        return last_ball.loop_no, 2, 1
+    return last_ball.loop_no + 1, 1, 1
+
+
+@router.post(
+    "/api/matches/{match_id}/predictions",
+    response_model=PredictionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_prediction(
+    match_id: str,
+    payload: PredictionRequest,
+    user: User = Depends(require_fan),
+    session: Session = Depends(get_session),
+) -> PredictionResponse:
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+
+    now = datetime.now(timezone.utc)
+    advance_locked(session, match, now)
+    if match.last_seq < due_sequence(match, now):
+        session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Match is catching up; retry the prediction shortly.",
+        )
+
+    loop_no, innings, over = _next_over(session, match)
+    if (payload.innings, payload.over) != (innings, over):
+        session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Predictions are only accepted for the next over before its first delivery.",
+        )
+
+    existing = session.scalar(
+        select(Prediction.id).where(
+            Prediction.match_id == match_id,
+            Prediction.loop_no == loop_no,
+            Prediction.innings == innings,
+            Prediction.over == over,
+            Prediction.user_id == user.id,
+        )
+    )
+    if existing is not None:
+        session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A prediction already exists for this over.",
+        )
+
+    prediction = Prediction(
+        match_id=match_id,
+        loop_no=loop_no,
+        innings=innings,
+        over=over,
+        user_id=user.id,
+        bucket=payload.bucket,
+    )
+    session.add(prediction)
+    try:
+        session.commit()
+        session.refresh(prediction)
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A prediction already exists for this over.",
+        ) from exc
+    return PredictionResponse.model_validate(prediction)
+
+
+@router.get(
+    "/api/matches/{match_id}/leaderboard",
+    response_model=LeaderboardResponse,
+)
+def get_leaderboard(
+    match_id: str,
+    session: Session = Depends(get_session),
+) -> LeaderboardResponse:
+    if session.get(Match, match_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+
+    rows = session.execute(
+        select(
+            User.id,
+            User.name,
+            func.sum(Prediction.points).label("points"),
+        )
+        .join(Prediction, Prediction.user_id == User.id)
+        .where(
+            Prediction.match_id == match_id,
+            Prediction.points.is_not(None),
+        )
+        .group_by(User.id, User.name)
+        .order_by(func.sum(Prediction.points).desc(), User.name, User.id)
+    ).all()
+    entries = [
+        LeaderboardEntry(
+            rank=rank,
+            user_id=row.id,
+            name=row.name,
+            points=int(row.points),
+        )
+        for rank, row in enumerate(rows, start=1)
+    ]
+    return LeaderboardResponse(entries=entries)
+
+
+@router.post(
+    "/api/matches/{match_id}/chat",
+    response_model=ChatResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_chat(
+    match_id: str,
+    payload: ChatRequest,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+) -> ChatResponse:
+    if is_blocklisted(payload.text):
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail="Message was rejected by moderation.",
+        )
+
+    match = session.scalar(
+        select(Match).where(Match.id == match_id).with_for_update()
+    )
+    if match is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
+    advance_locked(session, match)
+
+    locked_user = session.scalar(
+        select(User).where(User.id == user.id).with_for_update()
+    )
+    if locked_user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User no longer exists.")
+
+    database_now = session.scalar(select(func.now()))
+    cutoff = database_now - timedelta(seconds=10)
+    recent_count = session.scalar(
+        select(func.count(ChatMessage.id)).where(
+            ChatMessage.user_id == locked_user.id,
+            ChatMessage.created_at > cutoff,
+        )
+    )
+    if int(recent_count or 0) >= 5:
+        session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Chat rate limit exceeded. Try again shortly.",
+        )
+
+    match.last_chat_seq += 1
+    message = ChatMessage(
+        match_id=match_id,
+        seq=match.last_chat_seq,
+        loop_no=match.current_loop,
+        user_id=locked_user.id,
+        text=payload.text,
+    )
+    session.add(message)
+    session.commit()
+    session.refresh(message)
+    return ChatResponse(
+        seq=message.seq,
+        user_id=locked_user.id,
+        name=locked_user.name,
+        text=message.text,
+    )

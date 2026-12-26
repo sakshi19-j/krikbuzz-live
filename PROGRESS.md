@@ -5,7 +5,7 @@
 - [x] Phase 0 - Check workspace and tool versions; define the implementation and delivery plan.
 - [x] Phase 1 - Create the project skeleton, configuration, and local development workflow.
 - [x] Phase 2 - Implement FastAPI, database schema, authentication, match scoring, and contract endpoints.
-- [ ] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
+- [x] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
 - [ ] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
 - [ ] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
 - [ ] Phase 6 — Add focused unit/contract tests, load test, README, and architecture documentation.
@@ -42,6 +42,16 @@
 - Live Supabase smoke test passed for the exact health response, seeded `demo` match, empty ball replay, and admin/fan login roles. Tokens and `.env` values were not displayed.
 - `npm run test:api` passed 19 tests; `npm run build`, `npm run lint`, temporary-SQLite migration checks, and Pylance diagnostics passed. Pytest continues to emit one upstream Starlette/httpx deprecation warning.
 - Vercel function region `dub1` is configured to align with Supabase `eu-west-1`. No Vercel deployment or live WebSocket verification has been attempted yet.
+
+## Phase 3 - Live match, chat, and predictions
+
+- Added a repeatable two-innings T20 demo schedule with one event every 2.5 seconds. Match-row locking makes sequence allocation idempotent across instances; catch-up is capped at 120 deliveries per advance, and database retention keeps the latest 20 loops.
+- Added ordered WebSocket replay and live delivery with one ~300 ms poller per instance, live chat events, and an explicit `reset` event when a requested cursor predates retained balls. The endpoint returns clock-due deliveries for admin simulation; it does not bypass the match clock.
+- Added next-over predictions, locked once that over begins, unique per fan/over/loop, exact/adjacent scoring (10/3 points), and a scored-prediction leaderboard.
+- Added authenticated chat with a blocklist and a database-serialized five-message-per-ten-seconds limit. AI moderation and its timeout remain for phase 4.
+- Applied migration `2df48d8e55a3` to Supabase. A disposable SQLite upgrade and Alembic drift check passed; Supabase is at the same revision and `alembic check` reports no schema changes.
+- Verification: `npm run test:api` passed (31 tests); backend compilation, frontend build/lint, and local WebSocket route/replay tests passed. Pytest reports the existing upstream Starlette/httpx deprecation warning.
+- Deployment and live-link WebSocket/load verification remain for phase 7; automatic client reconnect is part of phase 5.
 
 ## Delivery notes
 

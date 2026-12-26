@@ -20,6 +20,7 @@ class Delivery:
     extra_type: ExtraType = ExtraType.NONE
     runs_completed: int = 0
     wicket: bool = False
+    next_batter: str | None = None
 
     def __post_init__(self) -> None:
         if min(self.bat_runs, self.extra_runs, self.runs_completed) < 0:
@@ -62,6 +63,8 @@ class Scoreboard:
             striker, non_striker = non_striker, striker
 
         legal_balls = self.legal_balls + int(delivery.is_legal)
+        if delivery.wicket and delivery.next_batter is not None:
+            striker = delivery.next_batter
         if delivery.is_legal and legal_balls % 6 == 0:
             striker, non_striker = non_striker, striker
 
