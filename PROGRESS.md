@@ -4,7 +4,7 @@
 
 - [x] Phase 0 - Check workspace and tool versions; define the implementation and delivery plan.
 - [x] Phase 1 - Create the project skeleton, configuration, and local development workflow.
-- [ ] Phase 2 - Implement FastAPI, database schema, authentication, match scoring, and contract endpoints (in progress; awaiting a valid Supabase pooler connection).
+- [x] Phase 2 - Implement FastAPI, database schema, authentication, match scoring, and contract endpoints.
 - [ ] Phase 3 — Implement deterministic match advancement, WebSocket replay/live delivery, chat, predictions, and leaderboard.
 - [ ] Phase 4 — Add Gemini/Groq integration, moderation, commentary, and question intent handling.
 - [ ] Phase 5 — Build the mobile-first React + Vite client and reconnecting live experience.
@@ -33,14 +33,15 @@
 - Local verification: `npm run build` and `npm run lint` passed; `npm run test:api` passed (1 test). FastAPI and Vite ran locally; direct and proxied health checks returned the exact contract response; the browser rendered the page and showed the API as ready. Pytest reports one upstream Starlette/httpx deprecation warning.
 - Vercel `vercel.json` parses as JSON. No Vercel deployment or live WebSocket verification has been attempted yet; those remain for the deployment phase.
 
-## Phase 2 - API foundation (checkpoint)
+## Phase 2 - API foundation
 
 - Added SQLAlchemy models and an Alembic schema migration, including the seeded `demo` match. The PostgreSQL engine requires a Supabase pooler hostname and disables psycopg prepared statements for pooler compatibility.
 - Added database-backed signup/login with Argon2 password hashes, signed Bearer tokens, fan-only self-signup, admin authorization helper, match listing, and ordered ball replay.
 - Added scoring primitives for legal deliveries, wides/no-balls, runs, wickets, legal-ball overs, run rate, and batter rotation.
-- Verification so far: `pytest` passed 19 tests; `npm run build`, `npm run lint`, `alembic upgrade head` on a temporary SQLite database, and `alembic check` passed. Tests use SQLite and do not establish Supabase connectivity.
-- The user configured `.env` privately and selected Vercel region `dub1` to align with Supabase `eu-west-1`. The first Supabase connection attempt failed during host resolution because the URI authority was malformed; no connection was established and no migration was applied. Added validation that rejects malformed pooler URIs before connecting.
-- Blocked before phase completion: correct the local pooler URI (percent-encode reserved password characters) before applying the migration and verifying the endpoints against Supabase. The URL must remain in the ignored `.env` file, never in chat.
+- Applied the migration to the user's Supabase transaction pooler, seeded the configured admin and test fan, and confirmed `alembic check` reports no schema drift.
+- Live Supabase smoke test passed for the exact health response, seeded `demo` match, empty ball replay, and admin/fan login roles. Tokens and `.env` values were not displayed.
+- `npm run test:api` passed 19 tests; `npm run build`, `npm run lint`, temporary-SQLite migration checks, and Pylance diagnostics passed. Pytest continues to emit one upstream Starlette/httpx deprecation warning.
+- Vercel function region `dub1` is configured to align with Supabase `eu-west-1`. No Vercel deployment or live WebSocket verification has been attempted yet.
 
 ## Delivery notes
 
