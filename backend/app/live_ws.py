@@ -50,26 +50,33 @@ class LiveMatchManager:
                 )
                 return False
 
+            existing_clients = bool(self._clients.get(match_id))
+            current_ball_cursor = self._ball_cursors.get(
+                match_id,
+                replay.latest_seq if not existing_clients else 0,
+            )
             if replay.replay_expired or since > replay.latest_seq:
                 await websocket.send_json(
                     {"type": "reset", "earliestSeq": replay.earliest_seq}
                 )
             for ball in replay.balls:
-                await websocket.send_json(
-                    BallResponse.model_validate(ball).model_dump(mode="json")
-                )
+                event = BallResponse.model_validate(ball).model_dump(mode="json")
+                await websocket.send_json(event)
+                if existing_clients and ball.seq > current_ball_cursor:
+                    await self._broadcast(match_id, event)
 
             self._clients[match_id].add(websocket)
             self._ball_cursors[match_id] = max(
-                self._ball_cursors.get(match_id, 0), replay.latest_seq
+                current_ball_cursor, replay.latest_seq
             )
-            self._chat_cursors[match_id] = max(
-                self._chat_cursors.get(match_id, 0), replay.latest_chat_seq
-            )
-            self._commentary_cursors[match_id] = max(
-                self._commentary_cursors.get(match_id, 0),
-                replay.latest_commentary_seq,
-            )
+            if not existing_clients:
+                self._chat_cursors[match_id] = replay.latest_chat_seq
+                self._commentary_cursors[match_id] = replay.latest_commentary_seq
+            else:
+                self._chat_cursors.setdefault(match_id, replay.latest_chat_seq)
+                self._commentary_cursors.setdefault(
+                    match_id, replay.latest_commentary_seq
+                )
             if replay.balls:
                 self._schedule_commentary(match_id)
             if self._poll_task is None or self._poll_task.done():

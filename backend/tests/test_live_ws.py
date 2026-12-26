@@ -25,17 +25,18 @@ def _ball(seq: int) -> Ball:
 
 
 class FakeWebSocket:
-    def __init__(self) -> None:
+    def __init__(self, ready_after: int = 5) -> None:
         self.messages: list[dict[str, object]] = []
         self.ready = asyncio.Event()
         self.closed: tuple[int, str] | None = None
+        self.ready_after = ready_after
 
     async def accept(self) -> None:
         return None
 
     async def send_json(self, message: dict[str, object]) -> None:
         self.messages.append(message)
-        if len(self.messages) >= 5:
+        if len(self.messages) >= self.ready_after:
             self.ready.set()
 
     async def close(self, code: int, reason: str) -> None:
@@ -113,6 +114,94 @@ def test_websocket_replay_live_delivery_and_reconnect_have_no_gap_or_duplicate(
         task = manager._poll_task
         await manager.disconnect(first)
         await manager.disconnect(reconnected)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(scenario())
+
+
+def test_join_replay_does_not_advance_existing_clients_past_unseen_events(
+    monkeypatch,
+):
+    state = {"latest": 1, "chat": 0, "commentary": 0}
+    balls = [_ball(seq) for seq in (1, 2)]
+
+    def fake_replay(match_id: str, since: int) -> ReplayBatch:
+        return ReplayBatch(
+            balls=[ball for ball in balls if since < ball.seq <= state["latest"]],
+            chats=[],
+            earliest_seq=1,
+            latest_seq=state["latest"],
+            latest_chat_seq=state["chat"],
+            replay_expired=False,
+            latest_commentary_seq=state["commentary"],
+        )
+
+    def fake_poll(
+        match_id: str, since: int, chat_since: int, **kwargs: int
+    ) -> ReplayBatch:
+        commentary_since = kwargs.get("commentary_since", 0)
+        return ReplayBatch(
+            balls=[ball for ball in balls if since < ball.seq <= state["latest"]],
+            chats=(
+                [ChatEvent(seq=1, user_id="fan", name="Fan", text="Go!")]
+                if chat_since < state["chat"]
+                else []
+            ),
+            earliest_seq=1,
+            latest_seq=state["latest"],
+            latest_chat_seq=state["chat"],
+            replay_expired=False,
+            commentaries=(
+                [CommentaryEvent(seq=2, commentary_seq=1, text="A line.")]
+                if commentary_since < state["commentary"]
+                else []
+            ),
+            latest_commentary_seq=state["commentary"],
+        )
+
+    monkeypatch.setattr("app.live_ws.load_replay", fake_replay)
+    monkeypatch.setattr("app.live_ws.poll_match", fake_poll)
+    monkeypatch.setattr("app.live_ws.generate_pending_commentary", lambda match_id: 0)
+
+    async def scenario() -> None:
+        manager = LiveMatchManager()
+        first = FakeWebSocket(ready_after=4)
+        second = FakeWebSocket(ready_after=3)
+        assert await manager.connect(first, "demo", 0)
+        await asyncio.sleep(0.01)
+
+        state.update(latest=2, chat=1, commentary=1)
+        assert await manager.connect(second, "demo", 1)
+        await asyncio.wait_for(
+            asyncio.gather(first.ready.wait(), second.ready.wait()),
+            timeout=1,
+        )
+
+        first_balls = [
+            event["seq"] for event in first.messages if event["type"] == "ball"
+        ]
+        second_balls = [
+            event["seq"] for event in second.messages if event["type"] == "ball"
+        ]
+        assert first_balls == [1, 2]
+        assert second_balls == [2]
+        for socket in (first, second):
+            chat_seqs = [
+                event["seq"]
+                for event in socket.messages
+                if event["type"] == "chat"
+            ]
+            assert chat_seqs == [1]
+            assert [
+                event["seq"]
+                for event in socket.messages
+                if event["type"] == "commentary"
+            ] == [2]
+
+        task = manager._poll_task
+        await manager.disconnect(first)
+        await manager.disconnect(second)
         if task is not None:
             await asyncio.wait_for(task, timeout=1)
 
