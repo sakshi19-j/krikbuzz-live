@@ -35,6 +35,25 @@ interface PredictionTarget {
   over: number
 }
 
+interface BrowserSpeechRecognition extends EventTarget {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  onend: ((event: Event) => void) | null
+  onerror: ((event: SpeechRecognitionErrorEvent) => void) | null
+  onresult: ((event: SpeechRecognitionEvent) => void) | null
+  start(): void
+}
+
+interface BrowserSpeechRecognitionConstructor {
+  new (): BrowserSpeechRecognition
+}
+
+type SpeechWindow = Window & {
+  SpeechRecognition?: BrowserSpeechRecognitionConstructor
+  webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor
+}
+
 function updateCommentary(
   current: Record<number, CommentaryLine>,
   seq: number,
@@ -111,6 +130,9 @@ function App() {
   const [askAnswer, setAskAnswer] = useState('')
   const [askBusy, setAskBusy] = useState(false)
   const [askError, setAskError] = useState('')
+  const [speechSupported, setSpeechSupported] = useState(false)
+  const [speechListening, setSpeechListening] = useState(false)
+  const [speechError, setSpeechError] = useState('')
   const [predictionBucket, setPredictionBucket] = useState('0-5')
   const [predictionMessage, setPredictionMessage] = useState('')
   const [predictionError, setPredictionError] = useState('')
@@ -175,6 +197,13 @@ function App() {
       active = false
     }
   }, [applyMatches, loadMatches])
+
+  useEffect(() => {
+    const speechWindow = window as SpeechWindow
+    setSpeechSupported(
+      Boolean(speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition),
+    )
+  }, [])
 
   useEffect(() => {
     if (!activeMatch) {
@@ -470,6 +499,44 @@ function App() {
     }
   }
 
+  const speakAskQuestion = () => {
+    const speechWindow = window as SpeechWindow
+    const SpeechRecognition =
+      speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition
+    if (!SpeechRecognition) {
+      return
+    }
+
+    const recognition = new SpeechRecognition()
+    recognition.lang = navigator.language
+    recognition.continuous = false
+    recognition.interimResults = false
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .filter((result) => result.isFinal)
+        .map((result) => result[0]?.transcript ?? '')
+        .join(' ')
+        .trim()
+        .slice(0, 400)
+      if (transcript) {
+        setAskQuestion(transcript)
+      }
+    }
+    recognition.onerror = (event) => {
+      if (
+        event.error === 'not-allowed' ||
+        event.error === 'service-not-allowed'
+      ) {
+        setSpeechError('Microphone permission denied.')
+      }
+    }
+    recognition.onend = () => setSpeechListening(false)
+
+    setSpeechError('')
+    setSpeechListening(true)
+    recognition.start()
+  }
+
   const submitPrediction = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!activeMatch || !auth || auth.user.role !== 'fan') {
@@ -757,10 +824,22 @@ function App() {
                     value={askQuestion}
                     onChange={(event) => setAskQuestion(event.target.value)}
                   />
+                  {speechSupported && (
+                    <button
+                      aria-label="Speak your question"
+                      className="button button--quiet"
+                      disabled={speechListening || askBusy}
+                      onClick={speakAskQuestion}
+                      type="button"
+                    >
+                      {speechListening ? 'Listening…' : 'Mic'}
+                    </button>
+                  )}
                   <button className="button button--primary" disabled={askBusy}>
                     {askBusy ? 'Thinking…' : 'Ask'}
                   </button>
                 </form>
+                {speechError && <p className="inline-error" role="alert">{speechError}</p>}
                 {askError && <p className="inline-error" role="alert">{askError}</p>}
                 {askAnswer && <p className="answer" role="status">{askAnswer}</p>}
               </section>
